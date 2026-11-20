@@ -1,0 +1,11 @@
+ultralytics
+opencv-contrib-python
+numpy
+streamlit
+streamlit-webrtc
+Pillow
+pytest
+pyyaml
+fastapi
+uvicorn[standard]
+python-multipart

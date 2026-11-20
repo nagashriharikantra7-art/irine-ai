@@ -1,0 +1,12 @@
+venv/
+__pycache__/
+.pytest_cache/
+.DS_Store
+data/raw_images/*
+data/processed_images/*
+outputs/*
+*.pt
+!.gitkeep
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
