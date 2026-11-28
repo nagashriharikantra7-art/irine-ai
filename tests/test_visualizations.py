@@ -63,7 +63,7 @@ def test_tracked_pill_shows_capitalized_name_and_measurement(monkeypatch) -> Non
         ],
     )
 
-    assert "Cell Phone | 146.2 x 71.5 mm | PASS" in labels
+    assert "Cell Phone | 146.2 x 71.5 | accuracy +/- 0.5 mm" in labels
 
 
 def test_tracked_pill_never_shows_pixel_measurements_before_calibration(monkeypatch) -> None:

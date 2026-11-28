@@ -174,11 +174,11 @@ def test_pipeline_skips_metric_measurement_without_calibration(monkeypatch) -> N
         "width_px": 7.0,
     }
     assert captured_overlay["uncalibrated"] is True
-    assert "Needed (S23 / ArUco / Manual)" in captured_overlay["debug_status"]
+    assert "Needed (ArUco / Manual)" in captured_overlay["debug_status"]
     assert "px" not in captured_overlay["debug_status"].lower()
 
 
-def test_uploaded_image_uses_s23_reference_for_metric_dimensions(monkeypatch) -> None:
+def test_uploaded_image_uses_focal_estimated_fallback(monkeypatch) -> None:
     image = np.zeros((200, 400, 3), dtype=np.uint8)
     contour = np.array(
         [[[10, 10]], [[303, 10]], [[303, 152]], [[10, 152]]],
@@ -189,21 +189,16 @@ def test_uploaded_image_uses_s23_reference_for_metric_dimensions(monkeypatch) ->
     monkeypatch.setattr(pipeline, "denoise_image", lambda source, method: source)
     monkeypatch.setattr(
         pipeline,
-        "get_pixels_per_metric",
-        lambda *args, **kwargs: {
-            "ppm": None,
-            "source": "uncalibrated",
-            "marker_corners": None,
-            "homography": None,
-        },
+        "compute_ppm_from_aruco",
+        lambda *args, **kwargs: (None, None),
     )
     monkeypatch.setattr(
         pipeline,
         "segment_objects",
         lambda *args, **kwargs: [
             {
-                "class_id": 67,
-                "class_name": "cell phone",
+                "class_id": 39,
+                "class_name": "bottle",
                 "confidence": 0.95,
                 "detection_source": "yolo",
                 "mask": np.ones(image.shape[:2], dtype=np.uint8),
@@ -216,28 +211,18 @@ def test_uploaded_image_uses_s23_reference_for_metric_dimensions(monkeypatch) ->
         "extract_primary_contour",
         lambda *args, **kwargs: contour,
     )
-
-    def fake_geometry(received_contour, *, homography=None):
-        return {
-            "center": (156.5, 81.0),
-            "length_px": 293.0,
-            "width_px": 142.0,
-            "box_points": points,
-            "length_mm": 146.3 if homography is not None else None,
-            "width_mm": 70.9 if homography is not None else None,
-        }
-
-    monkeypatch.setattr(pipeline, "fit_oriented_bounding_box", fake_geometry)
-    monkeypatch.setattr(pipeline, "draw_measurement_overlay", lambda *a, **k: image)
-    monkeypatch.setattr(pipeline, "_encode_png", lambda *a, **k: "encoded")
     monkeypatch.setattr(
         pipeline,
-        "evaluate_tolerance",
+        "fit_oriented_bounding_box",
         lambda *args, **kwargs: {
-            "dimensions": {},
-            "overall_status": "PASS",
+            "center": (156.5, 81.0),
+            "length_px": 170.0,
+            "width_px": 68.0,
+            "box_points": points,
         },
     )
+    monkeypatch.setattr(pipeline, "draw_measurement_overlay", lambda *a, **k: image)
+    monkeypatch.setattr(pipeline, "_encode_png", lambda *a, **k: "encoded")
 
     result = pipeline.run_measurement_pipeline(
         b"uploaded-image",
@@ -247,17 +232,16 @@ def test_uploaded_image_uses_s23_reference_for_metric_dimensions(monkeypatch) ->
         unit="mm",
         conf_threshold=0.15,
         denoise_method="none",
-        nominal={"length": 146.3, "width": 70.9},
+        nominal={"length": 200.0, "width": 80.0},
         tolerances={},
+        camera_distance_mm=400.0,
     )
 
-    assert result["calibration"]["source"] == "s23_reference"
-    assert result["calibration"]["homography"] is not None
-    assert result["objects"][0]["dimensions"] == {
-        "length": pytest.approx(146.3),
-        "width": pytest.approx(70.9),
-        "unit": "mm",
-    }
+    assert result["calibration"]["source"] == "focal_estimated"
+    assert result["calibration"]["ppm"] == pytest.approx(0.85 * 400 / 400.0)
+    assert result["objects"][0]["accuracy_margin_mm"] == pytest.approx(5.0)
+    assert result["objects"][0]["dimensions"]["length"] == pytest.approx(200.0)
+    assert result["objects"][0]["dimensions"]["width"] == pytest.approx(80.0)
 
 
 def test_live_dimensions_use_per_track_ema(monkeypatch) -> None:
@@ -528,45 +512,20 @@ def test_missing_optional_depth_runtime_does_not_stop_measurements(monkeypatch) 
     assert result["objects"][0]["distance_mm"] is None
 
 
-def test_live_pipeline_uses_s23_reference_for_metric_dimensions(monkeypatch) -> None:
+def test_live_pipeline_uses_auto_focal_calibration(monkeypatch) -> None:
     _reset_live_caches(monkeypatch)
-    frame = np.zeros((200, 500, 3), dtype=np.uint8)
-    phone_mask = np.ones((200, 500), dtype=np.uint8)
-    object_mask = np.full((200, 500), 2, dtype=np.uint8)
-    phone_contour = np.array(
-        [[[10, 10]], [[303, 10]], [[303, 152]], [[10, 152]]],
-        dtype=np.int32,
-    )
+    frame = np.zeros((200, 400, 3), dtype=np.uint8)
+    object_mask = np.ones((200, 400), dtype=np.uint8)
     object_contour = np.array(
-        [[[320, 10]], [[440, 10]], [[440, 90]], [[320, 90]]],
+        [[[20, 20]], [[190, 20]], [[190, 88]], [[20, 88]]],
         dtype=np.int32,
     )
-    phone_points = phone_contour.reshape(4, 2)
     object_points = object_contour.reshape(4, 2)
 
     monkeypatch.setattr(
         pipeline,
-        "get_pixels_per_metric",
-        lambda *args, **kwargs: {
-            "ppm": None,
-            "source": "uncalibrated",
-            "marker_corners": None,
-            "homography": None,
-        },
-    )
-    monkeypatch.setattr(
-        pipeline,
         "track_objects",
         lambda *args, **kwargs: [
-            {
-                "track_id": 1,
-                "class_id": 67,
-                "class_name": "cell phone",
-                "confidence": 0.95,
-                "detection_source": "yolo",
-                "mask": phone_mask,
-                "polygon": phone_points.tolist(),
-            },
             {
                 "track_id": 2,
                 "class_id": 73,
@@ -581,41 +540,28 @@ def test_live_pipeline_uses_s23_reference_for_metric_dimensions(monkeypatch) -> 
     monkeypatch.setattr(
         pipeline,
         "extract_primary_contour",
-        lambda mask, **kwargs: phone_contour if mask[0, 0] == 1 else object_contour,
+        lambda *args, **kwargs: object_contour,
     )
-
-    def fake_geometry(contour, *, homography=None):
-        is_phone = int(contour[0, 0, 0]) == 10
-        points = phone_points if is_phone else object_points
-        return {
-            "center": tuple(points.mean(axis=0)),
-            "length_px": 293.0 if is_phone else 120.0,
-            "width_px": 142.0 if is_phone else 80.0,
-            "box_points": points,
-            "length_mm": (
-                146.3 if is_phone else 60.0
-            ) if homography is not None else None,
-            "width_mm": (
-                70.9 if is_phone else 40.0
-            ) if homography is not None else None,
-        }
-
-    monkeypatch.setattr(pipeline, "fit_oriented_bounding_box", fake_geometry)
-
-    result = pipeline.run_live_frame(
-        frame,
-        unit="cm",
-        nominal={"length": 15.0, "width": 7.0},
-        tolerances={
-            "length": {"neg_tol": 100.0, "pos_tol": 100.0},
-            "width": {"neg_tol": 100.0, "pos_tol": 100.0},
+    monkeypatch.setattr(
+        pipeline,
+        "fit_oriented_bounding_box",
+        lambda *args, **kwargs: {
+            "center": tuple(object_points.mean(axis=0)),
+            "length_px": 170.0,
+            "width_px": 68.0,
+            "box_points": object_points,
         },
     )
 
-    assert result["calibration_source"] == "s23_reference"
+    result = pipeline.run_live_frame(
+        frame,
+        calibration_mode="auto",
+        camera_distance_mm=400.0,
+        unit="cm",
+    )
+
+    assert result["calibration_source"] == "focal_estimated"
     assert result["calibration_locked"] is True
-    assert result["homography"] is not None
-    assert result["objects"][0]["length"] == pytest.approx(14.63)
-    assert result["objects"][0]["width"] == pytest.approx(7.09)
-    assert result["objects"][1]["length"] == pytest.approx(6.0)
-    assert result["objects"][1]["width"] == pytest.approx(4.0)
+    assert result["objects"][0]["length"] == pytest.approx(20.0)
+    assert result["objects"][0]["width"] == pytest.approx(8.0)
+    assert result["objects"][0]["accuracy_margin_mm"] == pytest.approx(5.0)

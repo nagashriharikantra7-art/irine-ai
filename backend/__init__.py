@@ -1,1 +1,1 @@
-"""FastAPI backend for Cubix-AI."""
+"""FastAPI backend for Irine AI."""

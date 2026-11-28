@@ -1,7 +1,7 @@
 export type Unit = "mm" | "cm";
 export type Status = "PASS" | "FAIL";
 export type LiveStatus = Status | "UNCALIBRATED";
-export type CalibrationMode = "aruco" | "manual";
+export type CalibrationMode = "aruco" | "auto" | "manual";
 export type ModelChoice = "pretrained" | "custom";
 
 export interface DimensionTolerance {
@@ -28,6 +28,7 @@ export interface MeasurementObject {
     width: number;
     unit: Unit;
   };
+  accuracy_margin_mm?: number;
   center: number[];
   box_points: number[][];
   polygon: number[][];
@@ -65,6 +66,7 @@ export interface LiveTrackedObject {
   center: number[];
   length: number | null;
   width: number | null;
+  accuracy_margin_mm?: number | null;
   pixel_dimensions: { length_px: number; width_px: number };
   distance_mm: number | null;
   unit: Unit;

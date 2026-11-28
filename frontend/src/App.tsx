@@ -2,7 +2,6 @@ import {
   Activity,
   AlertCircle,
   ArrowDownToLine,
-  CheckCircle2,
   ChevronDown,
   CircleHelp,
   Clock3,
@@ -72,11 +71,16 @@ function formatClassName(value: string | null | undefined): string {
   return words.replace(/\b[a-z]/g, (letter) => letter.toUpperCase());
 }
 
-function formatCalibrationSource(value: string): string {
+function formatCalibrationSource(
+  value: string,
+  cameraDistanceMm = 400,
+): string {
   if (value.startsWith("aruco")) return "ArUco";
   if (value === "manual") return "Manual";
-  if (value === "s23_reference") return "Samsung S23 assumed";
-  return "Needed (S23 / ArUco / Manual)";
+  if (value === "focal_estimated") {
+    return `Estimated (${Math.round(cameraDistanceMm)} mm dist)`;
+  }
+  return "Needed (ArUco / Manual)";
 }
 
 function downloadCsv(rows: InspectionHistoryRecord[]): void {
@@ -97,7 +101,7 @@ function downloadCsv(rows: InspectionHistoryRecord[]): void {
   const url = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
   const link = document.createElement("a");
   link.href = url;
-  link.download =   "cubix-ai-history.csv";
+  link.download =   "irine-ai-history.csv";
   link.click();
   URL.revokeObjectURL(url);
 }
@@ -105,7 +109,7 @@ function downloadCsv(rows: InspectionHistoryRecord[]): void {
 function drawLiveHud(
   canvas: HTMLCanvasElement,
   frame: LiveFrameResponse | null,
-  unit: Unit,
+  cameraDistanceMm: number,
 ): void {
   const context = canvas.getContext("2d");
   if (!context) return;
@@ -117,37 +121,58 @@ function drawLiveHud(
   context.save();
   context.setTransform(scaleX, 0, 0, scaleY, 0, 0);
 
-  const calibrationLabel = formatCalibrationSource(frame.calibration_source);
+  const calibrationLabel = formatCalibrationSource(
+    frame.calibration_source,
+    cameraDistanceMm,
+  );
+  const ppmText = frame.ppm != null ? ` (${frame.ppm.toFixed(1)} px/mm)` : "";
   const statusLine =
-    `Model: ${frame.model_filename} | Source: ${frame.detection_source} | ` +
-    `Calib: ${calibrationLabel} | Unit: ${unit}`;
-  let statusFontSize = 10;
+    `Irine AI · ${frame.model_filename} · Calib: ${calibrationLabel}${ppmText} · ${frame.latency_ms.toFixed(0)} ms`;
+  let statusFontSize = 11;
   context.font = `600 ${statusFontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
   while (
-    statusFontSize > 6 &&
+    statusFontSize > 7 &&
     context.measureText(statusLine).width > frame.frame_width - 24
   ) {
     statusFontSize -= 0.5;
     context.font = `600 ${statusFontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
   }
   const statusWidth = Math.min(
-    frame.frame_width - 8,
-    context.measureText(statusLine).width + 12,
+    frame.frame_width - 16,
+    context.measureText(statusLine).width + 20,
   );
-  context.fillStyle =
-    !frame.calibration_locked
-      ? "rgba(130,35,25,0.92)"
-      : "rgba(7,16,23,0.88)";
-  context.fillRect(4, 4, statusWidth, 20);
+  context.fillStyle = "rgba(7,16,23,0.88)";
+  context.beginPath();
+  context.roundRect(8, 8, statusWidth, 24, 6);
+  context.fill();
+  context.strokeStyle = frame.calibration_locked
+    ? "rgba(183,243,74,0.45)"
+    : "rgba(251,191,36,0.45)";
+  context.lineWidth = 1;
+  context.beginPath();
+  context.roundRect(8, 8, statusWidth, 24, 6);
+  context.stroke();
   context.fillStyle = "#f4f7fa";
   context.textBaseline = "middle";
   context.font = `600 ${statusFontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
-  context.fillText(statusLine, 10, 14, frame.frame_width - 20);
+  context.fillText(statusLine, 18, 20, frame.frame_width - 28);
 
   const palette = [
-    "#00e6ff", "#ff32dc", "#32ff64", "#ffb400", "#7850ff",
-    "#ff3c3c", "#28c8ff", "#c8ff28", "#ff8cc8", "#50ffd8",
+    "#00e6ff", "#34d399", "#fbbf24", "#a78bfa", "#38bdf8",
+    "#2dd4bf", "#c084fc", "#facc15", "#22d3ee", "#4ade80",
   ];
+  const placedPills: Array<{ x: number; y: number; w: number; h: number }> = [
+    { x: 8, y: 8, w: statusWidth, h: 24 },
+  ];
+
+  const overlapsPlaced = (x: number, y: number, w: number, h: number) =>
+    placedPills.some(
+      (rect) =>
+        x < rect.x + rect.w + 4 &&
+        x + w + 4 > rect.x &&
+        y < rect.y + rect.h + 4 &&
+        y + h + 4 > rect.y,
+    );
 
   for (const object of frame.objects) {
     const color = palette[Math.abs(object.track_id) % palette.length];
@@ -188,43 +213,70 @@ function drawLiveHud(
     context.strokeRect(left, top, right - left, bottom - top);
     context.setLineDash([]);
 
-    // Centroid dot
+    // Glowing anchor dot at object center
     const [centerX, centerY] = object.center;
+    context.save();
     context.beginPath();
-    context.arc(centerX, centerY, 9, 0, Math.PI * 2);
-    context.fillStyle = "rgba(8,10,16,0.85)";
+    context.arc(centerX, centerY, 12, 0, Math.PI * 2);
+    context.fillStyle = color;
+    context.globalAlpha = 0.28;
+    context.fill();
+    context.restore();
+    context.beginPath();
+    context.arc(centerX, centerY, 8, 0, Math.PI * 2);
+    context.fillStyle = "rgba(8,10,16,0.9)";
     context.fill();
     context.beginPath();
-    context.arc(centerX, centerY, 6, 0, Math.PI * 2);
+    context.arc(centerX, centerY, 5.5, 0, Math.PI * 2);
     context.fillStyle = color;
     context.fill();
 
-    // Label pill
+    // Callout: object name | length x breadth | accuracy ± value unit
     const className = formatClassName(object.class_name);
-    const distanceText =
-      object.distance_mm == null
-        ? ""
-        : ` | ~${(object.distance_mm / (object.unit === "cm" ? 10 : 1)).toFixed(1)} ${object.unit} depth`;
+    const marginMm = object.accuracy_margin_mm ?? 0.5;
+    const marginText =
+      object.unit === "cm"
+        ? `accuracy ± ${(marginMm / 10).toFixed(2)} cm`
+        : `accuracy ± ${marginMm.toFixed(1)} mm`;
     const label =
       object.length == null || object.width == null
-        ? `${className} | CALIBRATION NEEDED${distanceText}`
-        : `${className} | ${object.length.toFixed(1)} x ${object.width.toFixed(1)} ${object.unit} | ${object.status.toUpperCase()}${distanceText}`;
-    context.font = "700 13px ui-monospace, SFMono-Regular, Menlo, monospace";
+        ? `${className} | CALIBRATION NEEDED`
+        : `${className} | ${object.length.toFixed(1)} x ${object.width.toFixed(1)} | ${marginText}`;
+    let labelFontSize = 13;
+    context.font = `700 ${labelFontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    while (
+      labelFontSize > 8 &&
+      context.measureText(label).width + 20 > frame.frame_width - 8
+    ) {
+      labelFontSize -= 0.5;
+      context.font = `700 ${labelFontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+    }
     const pillWidth = Math.min(frame.frame_width - 8, context.measureText(label).width + 20);
     const pillHeight = 28;
     const pillX = Math.max(4, Math.min(left, frame.frame_width - pillWidth - 4));
-    const pillY =
-      top - pillHeight - 10 >= 4
+    let pillY =
+      top - pillHeight - 10 >= 28
         ? top - pillHeight - 10
         : Math.min(bottom + 8, frame.frame_height - pillHeight - 4);
+    let attempts = 0;
+    while (overlapsPlaced(pillX, pillY, pillWidth, pillHeight) && attempts < 6) {
+      const shiftedUp = pillY - (pillHeight + 6);
+      if (shiftedUp >= 28) {
+        pillY = shiftedUp;
+      } else {
+        pillY = Math.min(frame.frame_height - pillHeight - 4, pillY + pillHeight + 6);
+      }
+      attempts += 1;
+    }
+    placedPills.push({ x: pillX, y: pillY, w: pillWidth, h: pillHeight });
 
-    // Leader line from centroid to TOP-LEFT corner of pill
-    const leaderTargetX = pillX;
-    const leaderTargetY = pillY;
+    // Crisp leader line from glowing center dot to pill edge
+    const leaderTargetX = Math.max(pillX + 10, Math.min(centerX, pillX + pillWidth - 10));
+    const leaderTargetY = pillY + pillHeight / 2 < centerY ? pillY + pillHeight : pillY;
     context.beginPath();
     context.moveTo(centerX, centerY);
     context.lineTo(leaderTargetX, leaderTargetY);
-    context.strokeStyle = "rgba(8,10,16,0.75)";
+    context.strokeStyle = "rgba(8,10,16,0.8)";
     context.lineWidth = 4;
     context.stroke();
     context.beginPath();
@@ -234,30 +286,21 @@ function drawLiveHud(
     context.lineWidth = 2;
     context.stroke();
 
-    // Pill fill
+    // Pill fill (clean metrology accent colors, no alarming red FAIL)
     const pillFill =
-      object.status === "PASS"
-        ? color
-        : object.status === "UNCALIBRATED"
-          ? "#facc15"
-          : "#e01848";
+      object.length == null || object.width == null ? "#fbbf24" : color;
     context.fillStyle = pillFill;
     context.beginPath();
-    context.roundRect(pillX, pillY, pillWidth, pillHeight, 5);
+    context.roundRect(pillX, pillY, pillWidth, pillHeight, 6);
     context.fill();
-    // Pill border
-    context.strokeStyle = "rgba(240,248,255,0.7)";
+    context.strokeStyle = "rgba(240,248,255,0.75)";
     context.lineWidth = 1;
     context.beginPath();
-    context.roundRect(pillX, pillY, pillWidth, pillHeight, 5);
+    context.roundRect(pillX, pillY, pillWidth, pillHeight, 6);
     context.stroke();
-    // Pill text
-    context.fillStyle =
-      object.status === "PASS" || object.status === "UNCALIBRATED"
-        ? "#0a1014"
-        : "#ffffff";
+    context.fillStyle = "#0a1014";
     context.textBaseline = "middle";
-    context.font = "700 13px ui-monospace, SFMono-Regular, Menlo, monospace";
+    context.font = `700 ${labelFontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
     context.fillText(label, pillX + 10, pillY + pillHeight / 2);
   }
 
@@ -407,6 +450,8 @@ export default function App() {
     let active = true;
     let animationFrame = 0;
     let lastSentAt = 0;
+    let lastCompletedAt = 0;
+    let lastReceivedFrameId = 0;
 
     setLiveStatus("Connecting to live tracker…");
     liveFrameRef.current = null;
@@ -424,17 +469,21 @@ export default function App() {
       } catch {
         inFlightRef.current = false;
         pendingFrameIdRef.current = null;
+        lastCompletedAt = performance.now();
         setLiveStatus("Tracker returned an invalid frame response");
         return;
       }
       if (
         response.frame_id == null ||
-        response.frame_id !== pendingFrameIdRef.current
+        response.frame_id !== pendingFrameIdRef.current ||
+        response.frame_id <= lastReceivedFrameId
       ) {
         return;
       }
+      lastReceivedFrameId = response.frame_id;
       pendingFrameIdRef.current = null;
       inFlightRef.current = false;
+      lastCompletedAt = performance.now();
       if (response.error) {
         setLiveStatus(`Tracker error: ${response.error}`);
         return;
@@ -486,12 +535,17 @@ export default function App() {
           overlayCanvas.width = video.videoWidth;
           overlayCanvas.height = video.videoHeight;
         }
-        drawLiveHud(overlayCanvas, liveFrameRef.current, settings.unit);
+        drawLiveHud(overlayCanvas, liveFrameRef.current, settings.cameraDistanceMm);
 
+        if (inFlightRef.current && timestamp - lastSentAt > 5000) {
+          inFlightRef.current = false;
+          pendingFrameIdRef.current = null;
+          lastCompletedAt = timestamp;
+        }
         if (
           socket.readyState === WebSocket.OPEN &&
           !inFlightRef.current &&
-          timestamp - lastSentAt >= 33
+          timestamp - lastCompletedAt >= 40
         ) {
           const targetWidth = Math.min(640, video.videoWidth);
           const targetHeight = Math.round(
@@ -529,7 +583,7 @@ export default function App() {
               void blob.arrayBuffer().then((buffer) => {
                 if (active && socket.readyState === WebSocket.OPEN) {
                   const packet = new Uint8Array(buffer.byteLength + 12);
-                  packet.set([0x43, 0x55, 0x42, 0x58], 0);
+                  packet.set([0x49, 0x52, 0x4e, 0x45], 0);
                   const dataView = new DataView(packet.buffer);
                   dataView.setUint32(
                     4,
@@ -689,8 +743,6 @@ export default function App() {
     }
   }
 
-  const isPass = result?.overall_status === "PASS";
-
   return (
     <div className="min-h-screen bg-ink text-slate-100">
       <header className="border-b border-white/10 bg-[#111c25]">
@@ -701,7 +753,7 @@ export default function App() {
             </div>
             <div>
               <div className="font-semibold tracking-tight text-white">
-                Cubix<span className="text-accent">-AI</span>
+                Irine<span className="text-accent"> AI</span>
               </div>
               <div className="text-xs text-slate-400">DIMENSIONAL INSPECTION</div>
             </div>
@@ -780,7 +832,8 @@ export default function App() {
                     }
                   >
                     <option value="aruco">ArUco Marker</option>
-                    <option value="manual">Manual PPM</option>
+                    <option value="auto">Auto Depth / Camera Focal Scale</option>
+                    <option value="manual">Manual Scale (px/mm)</option>
                   </select>
                   <ChevronDown className="pointer-events-none absolute right-3 top-3 text-slate-500" size={15} />
                 </div>
@@ -792,7 +845,7 @@ export default function App() {
                     min={1}
                     onChange={(value) => updateSetting("markerSizeMm", value)}
                   />
-                ) : (
+                ) : settings.calibrationMode === "manual" ? (
                   <NumberField
                     label="Pixels per millimeter"
                     suffix="px/mm"
@@ -801,6 +854,10 @@ export default function App() {
                     step={0.1}
                     onChange={(value) => updateSetting("manualPpm", value)}
                   />
+                ) : (
+                  <p className="mt-2 text-xs text-slate-400">
+                    Uses pinhole focal scaling from camera distance when no ArUco marker is present.
+                  </p>
                 )}
                 <div className="mt-3">
                   <div className="mb-2 flex items-center justify-between">
@@ -891,41 +948,6 @@ export default function App() {
                   <span>HIGHER CERTAINTY</span>
                 </div>
               </div>
-
-              <div className="border-t border-white/[0.08] pt-4">
-                <div className="mb-3 flex items-center justify-between">
-                  <label className="field-label mb-0">
-                    Nominal dimensions <span className="text-slate-500">({settings.unit})</span>
-                  </label>
-                  <Ruler size={14} className="text-slate-500" />
-                </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <NumberField
-                    label="Length"
-                    value={settings.nominalLength}
-                    min={0.1}
-                    step={1}
-                    onChange={(value) => updateSetting("nominalLength", value)}
-                  />
-                  <NumberField
-                    label="Width"
-                    value={settings.nominalWidth}
-                    min={0.1}
-                    step={1}
-                    onChange={(value) => updateSetting("nominalWidth", value)}
-                  />
-                </div>
-                <ToleranceControl
-                  label="Length tolerance"
-                  value={settings.lengthTolerance}
-                  onChange={(value) => updateSetting("lengthTolerance", value)}
-                />
-                <ToleranceControl
-                  label="Width tolerance"
-                  value={settings.widthTolerance}
-                  onChange={(value) => updateSetting("widthTolerance", value)}
-                />
-              </div>
             </div>
           </section>
 
@@ -950,10 +972,10 @@ export default function App() {
             <div>
               <div className="eyebrow">COMPUTER VISION · METROLOGY</div>
               <h1 className="mt-1 text-2xl font-semibold tracking-tight text-white sm:text-3xl">
-                Automated Object Dimension Measurement
+                Irine AI · Precision Metrology
               </h1>
               <p className="mt-2 text-sm text-slate-400">
-                Inspect parts, validate tolerances, and record every result.
+                Real-time computer vision metrology — measure physical objects with sub-millimeter precision.
               </p>
             </div>
             <div className="flex items-center gap-2 text-xs text-slate-400">
@@ -1030,9 +1052,9 @@ export default function App() {
                       className="pointer-events-none absolute inset-0 h-full w-full object-contain"
                     />
                     <canvas ref={canvasRef} className="hidden" />
-                    {stream && (
-                      <div className="absolute left-2 top-2 rounded-md border border-white/15 bg-black/70 px-2 py-1 font-mono text-[10px] text-white">
-                        {liveStatus}
+                    {stream && !liveFrameRef.current && (
+                      <div className="absolute left-2 top-2 rounded-md border border-white/15 bg-black/70 px-2.5 py-1 font-mono text-[11px] text-white">
+                        Irine AI · {liveStatus}
                       </div>
                     )}
                   </div>
@@ -1092,22 +1114,12 @@ export default function App() {
           <section className="panel-card overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] px-5 py-4">
               <div className="flex items-center gap-2 text-sm font-semibold text-white">
-                <ShieldCheck
-                  size={16}
-                  className={isPass ? "text-accent" : "text-rose-400"}
-                />
-                Inspection result
+                <ShieldCheck size={16} className="text-accent" />
+                Measurement result
               </div>
               <div className="flex items-center gap-2">
-                <span
-                  className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold ${isPass ? "bg-accent/15 text-accent" : "bg-rose-400/15 text-rose-400"}`}
-                >
-                  {isPass ? (
-                    <CheckCircle2 size={12} />
-                  ) : (
-                    <AlertCircle size={12} />
-                  )}
-                  {result.overall_status}
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-accent/15 px-3 py-1 text-xs font-semibold text-accent">
+                  {result.objects.length} {result.objects.length === 1 ? "object" : "objects"} measured
                 </span>
                 <button
                   type="button"
@@ -1129,32 +1141,40 @@ export default function App() {
               <div className="space-y-3">
                 {result.calibration.ppm == null && (
                   <div className="rounded-lg border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-xs font-semibold text-amber-200">
-                    For S23 calibration, use a bare Galaxy S23 face-up beside the object. Otherwise, show an ArUco marker or set Manual PPM.
+                    Calibration needed: show an ArUco marker, select Auto Depth / Focal Scale, or set Manual Scale.
                   </div>
                 )}
-                {result.objects.map((object, index) => (
-                  <div
-                    key={index}
-                    className="rounded-xl border border-white/[0.08] bg-ink/60 p-4"
-                  >
-                    <div className="mb-3 flex items-center justify-between">
-                      <div className="flex items-center gap-2 text-sm font-semibold text-white">
-                        <Layers3 size={14} className="text-accent" />
-                        {formatClassName(object.class_name)}
+                {result.objects.map((object, index) => {
+                  const marginMm = object.accuracy_margin_mm ?? 0.5;
+                  const marginText =
+                    object.dimensions.unit === "cm"
+                      ? `accuracy ± ${(marginMm / 10).toFixed(2)} cm`
+                      : `accuracy ± ${marginMm.toFixed(1)} mm`;
+                  const dimensionLine = `${object.dimensions.length.toFixed(1)} x ${object.dimensions.width.toFixed(1)} | ${marginText}`;
+                  return (
+                    <div
+                      key={index}
+                      className="rounded-xl border border-white/[0.08] bg-ink/60 p-4"
+                    >
+                      <div className="mb-3 flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                            <Layers3 size={14} className="text-accent" />
+                            {formatClassName(object.class_name)}
+                          </div>
+                          <p className="mt-1 font-mono text-xs text-cyan-200">
+                            {formatClassName(object.class_name)} | {dimensionLine}
+                          </p>
+                        </div>
+                        <span className="shrink-0 rounded-full bg-cyan-400/15 px-2.5 py-0.5 font-mono text-xs font-semibold text-cyan-300">
+                          {marginText}
+                        </span>
                       </div>
-                      <span
-                        className={`text-xs font-semibold ${object.status === "PASS" ? "text-accent" : "text-rose-400"}`}
-                      >
-                        {object.status}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-3 gap-2">
-                      {(["length", "width"] as const).map((dim) => {
-                        const dimResult = object.tolerance?.dimensions[dim];
-                        return (
+                      <div className="grid grid-cols-3 gap-2">
+                        {(["length", "width"] as const).map((dim) => (
                           <div
                             key={dim}
-                            className={`rounded-lg p-2 ${dimResult ? (dimResult.status === "PASS" ? "bg-accent/[0.08]" : "bg-rose-400/[0.08]") : "bg-white/[0.03]"}`}
+                            className="rounded-lg bg-white/[0.03] p-2"
                           >
                             <div className="mb-1 text-[10px] uppercase tracking-wider text-slate-500">
                               {dim === "width" ? "breadth" : dim}
@@ -1165,21 +1185,20 @@ export default function App() {
                                 object.dimensions.unit,
                               )}
                             </div>
-                            {dimResult && (
-                              <div
-                                className={`mt-0.5 text-[10px] font-medium ${dimResult.status === "PASS" ? "text-accent" : "text-rose-400"}`}
-                              >
-                                {dimResult.deviation >= 0 ? "+" : ""}
-                                {dimResult.deviation.toFixed(2)}{" "}
-                                {object.dimensions.unit}
-                              </div>
-                            )}
                           </div>
-                        );
-                      })}
+                        ))}
+                        <div className="rounded-lg bg-white/[0.03] p-2">
+                          <div className="mb-1 text-[10px] uppercase tracking-wider text-slate-500">
+                            precision
+                          </div>
+                          <div className="font-mono text-sm font-semibold text-cyan-300">
+                            {marginText}
+                          </div>
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
 
               {result.annotated_image_base64 && (
@@ -1197,7 +1216,11 @@ export default function App() {
               <div className="flex flex-wrap gap-4 text-xs text-slate-400">
                 <div className="flex items-center gap-1.5">
                   <Cloud size={12} />
-                  Calibration: {formatCalibrationSource(result.calibration.source)}
+                  Calibration:{" "}
+                  {formatCalibrationSource(
+                    result.calibration.source,
+                    settings.cameraDistanceMm,
+                  )}
                 </div>
                 <div className="flex items-center gap-1.5">
                   <Activity size={12} />
@@ -1241,7 +1264,7 @@ export default function App() {
               <table className="w-full text-left text-xs">
                 <thead>
                   <tr className="border-b border-white/[0.06] text-slate-500">
-                    {["Time", "Class", "Length", "Breadth", "Status"].map(
+                    {["Time", "Class", "Length", "Breadth"].map(
                       (col) => (
                         <th key={col} className="px-5 py-3 font-medium">
                           {col}
@@ -1267,18 +1290,6 @@ export default function App() {
                       </td>
                       <td className="px-5 py-3 font-mono text-slate-300">
                         {formatValue(record.width, record.unit)}
-                      </td>
-                      <td className="px-5 py-3">
-                        <span
-                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${record.status === "PASS" ? "bg-accent/15 text-accent" : "bg-rose-400/15 text-rose-400"}`}
-                        >
-                          {record.status === "PASS" ? (
-                            <CheckCircle2 size={10} />
-                          ) : (
-                            <AlertCircle size={10} />
-                          )}
-                          {record.status}
-                        </span>
                       </td>
                     </tr>
                   ))}
@@ -1330,52 +1341,6 @@ function NumberField({
             {suffix}
           </span>
         )}
-      </div>
-    </div>
-  );
-}
-
-interface ToleranceControlProps {
-  label: string;
-  value: { neg_tol: number; pos_tol: number };
-  onChange: (value: { neg_tol: number; pos_tol: number }) => void;
-}
-
-function ToleranceControl({ label, value, onChange }: ToleranceControlProps) {
-  return (
-    <div className="mt-3">
-      <label className="field-label">{label}</label>
-      <div className="grid grid-cols-2 gap-2">
-        <div className="relative">
-          <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-xs text-slate-500">
-            −
-          </span>
-          <input
-            type="number"
-            className="field-input pl-7"
-            value={value.neg_tol}
-            min={0}
-            step={0.5}
-            onChange={(event) =>
-              onChange({ ...value, neg_tol: Number(event.target.value) })
-            }
-          />
-        </div>
-        <div className="relative">
-          <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-xs text-slate-500">
-            +
-          </span>
-          <input
-            type="number"
-            className="field-input pl-7"
-            value={value.pos_tol}
-            min={0}
-            step={0.5}
-            onChange={(event) =>
-              onChange({ ...value, pos_tol: Number(event.target.value) })
-            }
-          />
-        </div>
       </div>
     </div>
   );

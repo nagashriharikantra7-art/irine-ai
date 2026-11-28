@@ -28,7 +28,7 @@ def render_sidebar_controls() -> dict[str, Any]:
         unit = st.radio("Measurement unit", ("mm", "cm"), horizontal=True)
         calibration_label = st.radio(
             "Calibration mode",
-            ("ArUco Marker", "Manual PPM"),
+            ("ArUco Marker", "Auto Depth / Focal Scale", "Manual Scale (px/mm)"),
         )
         model_choice = st.selectbox(
             "Segmentation model",
@@ -41,7 +41,11 @@ def render_sidebar_controls() -> dict[str, Any]:
         )
 
         calibration_mode = (
-            "aruco" if calibration_label == "ArUco Marker" else "manual"
+            "aruco"
+            if calibration_label == "ArUco Marker"
+            else "auto"
+            if calibration_label == "Auto Depth / Focal Scale"
+            else "manual"
         )
         marker_size_mm = float(DEFAULT_MARKER_SIZE_MM)
         manual_ppm = float(DEFAULT_MANUAL_PPM)
@@ -97,42 +101,11 @@ def render_sidebar_controls() -> dict[str, Any]:
             step=0.05,
         )
         denoise = st.checkbox("Denoise image", value=True)
-
-        st.subheader("Nominal target dimensions (mm)")
-        nominal = {
-            "length": st.number_input(
-                "Length",
-                min_value=0.1,
-                value=float(DEFAULT_NOMINAL_MM),
-                step=1.0,
-            ),
-            "width": st.number_input(
-                "Width",
-                min_value=0.1,
-                value=50.0,
-                step=1.0,
-            ),
+        nominal = {"length": float(DEFAULT_NOMINAL_MM), "width": 50.0}
+        tolerances = {
+            "length": {"neg_tol": float(DEFAULT_TOLERANCE_MM), "pos_tol": float(DEFAULT_TOLERANCE_MM)},
+            "width": {"neg_tol": float(DEFAULT_TOLERANCE_MM), "pos_tol": float(DEFAULT_TOLERANCE_MM)},
         }
-        tolerances: dict[str, dict[str, float]] = {}
-        for dimension, title in (("length", "Length"), ("width", "Width")):
-            negative, positive = st.columns(2)
-            with negative:
-                neg_tol = st.number_input(
-                    f"{title} - tolerance",
-                    min_value=0.0,
-                    value=float(DEFAULT_TOLERANCE_MM),
-                    step=0.1,
-                    key=f"{dimension}_neg_tol",
-                )
-            with positive:
-                pos_tol = st.number_input(
-                    f"{title} + tolerance",
-                    min_value=0.0,
-                    value=float(DEFAULT_TOLERANCE_MM),
-                    step=0.1,
-                    key=f"{dimension}_pos_tol",
-                )
-            tolerances[dimension] = {"neg_tol": neg_tol, "pos_tol": pos_tol}
 
     return {
         "input_mode": input_mode,
@@ -157,12 +130,13 @@ def render_metrics_panel(
     calibration_info: dict[str, Any],
     latency_ms: float,
 ) -> None:
-    """Render measurement cards and a prominent inspection verdict."""
+    """Render measurement cards for the inspected object."""
+    del tolerance_result
     unit = str(measurement.get("unit", "mm"))
     calibration_source = str(calibration_info.get("source", "needed"))
     calibration_label = (
-        "Samsung S23 assumed"
-        if calibration_source == "s23_reference"
+        "Estimated (Focal Scale)"
+        if calibration_source == "focal_estimated"
         else calibration_source.replace("_", " ").title()
     )
     values = (
@@ -174,21 +148,6 @@ def render_metrics_panel(
     columns = st.columns(len(values))
     for column, (label, value) in zip(columns, values, strict=True):
         column.metric(label, value)
-
-    status = str(tolerance_result.get("overall_status", "FAIL")).upper()
-    is_pass = status == "PASS"
-    background = "#dcfce7" if is_pass else "#fee2e2"
-    foreground = "#166534" if is_pass else "#991b1b"
-    st.markdown(
-        f"""
-        <div style="background:{background};color:{foreground};padding:1rem;
-                    border-radius:0.6rem;text-align:center;font-size:1.5rem;
-                    font-weight:700;margin:0.75rem 0 1rem">
-            INSPECTION STATUS: {status}
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
 
 
 def render_history_table(history: list[dict[str, Any]]) -> None:

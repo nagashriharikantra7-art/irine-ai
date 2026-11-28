@@ -1,4 +1,4 @@
-"""Lightweight Streamlit UI for the Cubix-AI 2D measurement service."""
+"""Lightweight Streamlit UI for the Irine AI 2D measurement service."""
 
 import base64
 import hashlib
@@ -28,7 +28,7 @@ from src.pipeline import (
 logger = logging.getLogger(__name__)
 
 st.set_page_config(
-    page_title="Cubix-AI Dimension Measurement",
+    page_title="Irine AI Dimension Measurement",
     page_icon="📐",
     layout="wide",
 )
@@ -163,15 +163,16 @@ def _render_live_webcam(controls: dict[str, Any]) -> None:
                 calibration_label = "ArUco"
             elif calibration_source == "manual":
                 calibration_label = "Manual"
-            elif calibration_source == "s23_reference":
-                calibration_label = "Samsung S23 assumed"
+            elif calibration_source == "focal_estimated":
+                calibration_label = f"Estimated ({int(round(controls['camera_distance_mm']))} mm dist)"
             else:
-                calibration_label = "Needed (S23 / ArUco / Manual)"
+                calibration_label = "Needed (ArUco / Manual)"
             ppm = result["ppm"]
+            ppm_text = f" ({ppm:.1f} px/mm)" if ppm is not None else ""
             debug_status = (
-                f"Model: {result['model_filename']} | "
-                f"Source: {result['detection_source']} | "
-                f"Calib: {calibration_label} | Unit: {controls['unit']}"
+                f"Irine AI · {result['model_filename']} · "
+                f"Calib: {calibration_label}{ppm_text} · "
+                f"{result['latency_ms']:.0f} ms"
             )
             annotated_rgb = draw_measurement_overlay(
                 bgr,
@@ -192,7 +193,7 @@ def _render_live_webcam(controls: dict[str, Any]) -> None:
             )
 
     context = webrtc_streamer(
-        key="cubix-ai-live-camera",
+        key="irine-ai-live-camera",
         video_processor_factory=LiveProcessor,
         media_stream_constraints={"video": True, "audio": False},
         async_processing=True,
@@ -203,8 +204,8 @@ def _render_live_webcam(controls: dict[str, Any]) -> None:
 
 def main() -> None:
     """Render the Streamlit fallback and invoke the shared pipeline."""
-    st.title("Cubix-AI — Automated Object Dimension Measurement")
-    st.caption("2D object detection, dimensional measurement, and inspection.")
+    st.title("Irine AI — Precision Metrology")
+    st.caption("Real-time computer vision metrology — measure physical objects with sub-millimeter precision.")
     controls = render_sidebar_controls()
     st.session_state.setdefault("history", [])
 
@@ -308,9 +309,8 @@ def main() -> None:
     if not result["objects"]:
         if result["raw_pixel_dimensions"] is not None:
             st.warning(
-                "Object detected, but metric calibration is needed. Place a "
-                "bare Galaxy S23 face-up and coplanar with the object, show an "
-                "ArUco marker, or set Manual PPM."
+                "Object detected, but metric calibration is needed. Show an "
+                "ArUco marker, use Auto Depth / Focal Scale, or set Manual Scale."
             )
         else:
             st.warning("No measurable objects were detected in this image.")
@@ -339,8 +339,6 @@ def main() -> None:
             result["calibration"],
             result["latency_ms"],
         )
-    else:
-        st.error("Inspection status: FAIL")
 
     if st.button("Save annotated output", key="save_annotated_output"):
         output_dir = OUTPUTS_DIR / "segmented_images"

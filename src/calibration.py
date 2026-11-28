@@ -17,6 +17,10 @@ _SCALE_CACHE: dict[
 _SCALE_CACHE_LOCK = Lock()
 _PPM_EMA_ALPHA = 0.2
 _HOMOGRAPHY_MOVE_THRESHOLD_PX = 12.0
+_MIN_ARUCO_SIDE_PX = 24.0
+_MIN_REALISTIC_PPM = 1.0
+_MAX_REALISTIC_PPM = 40.0
+_DEFAULT_FOCAL_FACTOR = 0.85
 
 
 class CalibrationInfo(TypedDict):
@@ -26,6 +30,18 @@ class CalibrationInfo(TypedDict):
     source: str
     marker_corners: np.ndarray | None
     homography: np.ndarray | None
+
+
+def estimate_focal_ppm(
+    image_shape: tuple[int, ...],
+    camera_distance_mm: float = 400.0,
+) -> float:
+    """Estimate pixels-per-mm using standard pinhole focal-length scaling."""
+    if camera_distance_mm <= 0 or not np.isfinite(camera_distance_mm):
+        raise ValueError("camera_distance_mm must be a finite positive value.")
+    height, width = image_shape[:2]
+    focal_px = _DEFAULT_FOCAL_FACTOR * float(max(height, width))
+    return float(focal_px / camera_distance_mm)
 
 
 def compute_ppm_from_aruco(
@@ -54,6 +70,9 @@ def compute_ppm_from_aruco(
     parameters.adaptiveThreshWinSizeMin = 3
     parameters.adaptiveThreshWinSizeMax = 23
     parameters.adaptiveThreshWinSizeStep = 10
+    parameters.minMarkerPerimeterRate = 0.04
+    parameters.errorCorrectionRate = 0.4
+    parameters.minDistanceToBorder = 10
     if hasattr(aruco, "ArucoDetector"):
         corners, _, _ = aruco.ArucoDetector(
             dictionary,
@@ -86,9 +105,12 @@ def compute_ppm_from_aruco(
         marker_corners - np.roll(marker_corners, -1, axis=0), axis=1
     )
     average_side_px = float(np.mean(side_lengths))
-    if not np.isfinite(average_side_px) or average_side_px <= 0:
+    if not np.isfinite(average_side_px) or average_side_px < _MIN_ARUCO_SIDE_PX:
         return None, None
-    return average_side_px / marker_size_mm, marker_corners
+    ppm = average_side_px / marker_size_mm
+    if not (_MIN_REALISTIC_PPM <= ppm <= _MAX_REALISTIC_PPM):
+        return None, None
+    return ppm, marker_corners
 
 
 def _marker_homography(
@@ -160,10 +182,14 @@ def get_pixels_per_metric(
     mode: str = "aruco",
     manual_ppm: float = DEFAULT_MANUAL_PPM,
     marker_size_mm: float = DEFAULT_MARKER_SIZE_MM,
+    *,
+    use_scale_cache: bool = True,
+    allow_focal_fallback: bool = False,
+    camera_distance_mm: float = 400.0,
 ) -> CalibrationInfo:
-    """Return a current or cached ArUco scale, or the configured manual scale."""
-    if mode not in {"aruco", "manual"}:
-        raise ValueError("mode must be either 'aruco' or 'manual'.")
+    """Return ArUco, focal-estimated, or manual pixel-to-millimeter scale."""
+    if mode not in {"aruco", "manual", "auto"}:
+        raise ValueError("mode must be 'aruco', 'manual', or 'auto'.")
     if not np.isfinite(manual_ppm) or manual_ppm <= 0:
         raise ValueError("manual_ppm must be a finite positive value.")
     if mode == "manual":
@@ -173,55 +199,66 @@ def get_pixels_per_metric(
             "marker_corners": None,
             "homography": None,
         }
+    if mode == "auto":
+        return {
+            "ppm": estimate_focal_ppm(image.shape, camera_distance_mm),
+            "source": "focal_estimated",
+            "marker_corners": None,
+            "homography": None,
+        }
 
     ppm, marker_corners = compute_ppm_from_aruco(image, marker_size_mm)
     homography = _marker_homography(marker_corners, marker_size_mm)
     height, width = image.shape[:2]
     cache_key = (float(marker_size_mm), width, height)
     if ppm is not None:
-        with _SCALE_CACHE_LOCK:
-            cached = _SCALE_CACHE.get(cache_key)
-            if cached is None:
-                smoothed_ppm = ppm
-                locked_homography = homography
-                locked_corners = (
-                    marker_corners.copy()
-                    if marker_corners is not None
-                    else None
-                )
-            else:
-                cached_ppm, cached_homography, locked_corners = cached
-                smoothed_ppm = (
-                    _PPM_EMA_ALPHA * ppm
-                    + (1.0 - _PPM_EMA_ALPHA) * cached_ppm
-                )
-                marker_moved = (
-                    marker_corners is not None
-                    and locked_corners is not None
-                    and float(
-                        np.max(
-                            np.linalg.norm(
-                                marker_corners - locked_corners,
-                                axis=1,
-                            )
-                        )
-                    )
-                    > _HOMOGRAPHY_MOVE_THRESHOLD_PX
-                )
-                if marker_moved or cached_homography is None:
+        if use_scale_cache:
+            with _SCALE_CACHE_LOCK:
+                cached = _SCALE_CACHE.get(cache_key)
+                if cached is None:
+                    smoothed_ppm = ppm
                     locked_homography = homography
                     locked_corners = (
                         marker_corners.copy()
                         if marker_corners is not None
-                        else locked_corners
+                        else None
                     )
                 else:
-                    locked_homography = cached_homography
-            _SCALE_CACHE[cache_key] = (
-                smoothed_ppm,
-                locked_homography,
-                locked_corners,
-            )
+                    cached_ppm, cached_homography, locked_corners = cached
+                    smoothed_ppm = (
+                        _PPM_EMA_ALPHA * ppm
+                        + (1.0 - _PPM_EMA_ALPHA) * cached_ppm
+                    )
+                    marker_moved = (
+                        marker_corners is not None
+                        and locked_corners is not None
+                        and float(
+                            np.max(
+                                np.linalg.norm(
+                                    marker_corners - locked_corners,
+                                    axis=1,
+                                )
+                            )
+                        )
+                        > _HOMOGRAPHY_MOVE_THRESHOLD_PX
+                    )
+                    if marker_moved or cached_homography is None:
+                        locked_homography = homography
+                        locked_corners = (
+                            marker_corners.copy()
+                            if marker_corners is not None
+                            else locked_corners
+                        )
+                    else:
+                        locked_homography = cached_homography
+                _SCALE_CACHE[cache_key] = (
+                    smoothed_ppm,
+                    locked_homography,
+                    locked_corners,
+                )
+        else:
+            smoothed_ppm = ppm
+            locked_homography = homography
         return {
             "ppm": smoothed_ppm,
             "source": "aruco",
@@ -229,15 +266,23 @@ def get_pixels_per_metric(
             "homography": locked_homography,
         }
 
-    with _SCALE_CACHE_LOCK:
-        cached_calibration = _SCALE_CACHE.get(cache_key)
-    if cached_calibration is not None:
-        cached_ppm, cached_homography, _ = cached_calibration
+    if use_scale_cache:
+        with _SCALE_CACHE_LOCK:
+            cached_calibration = _SCALE_CACHE.get(cache_key)
+        if cached_calibration is not None:
+            cached_ppm, cached_homography, _ = cached_calibration
+            return {
+                "ppm": cached_ppm,
+                "source": "aruco_locked",
+                "marker_corners": None,
+                "homography": cached_homography,
+            }
+    if allow_focal_fallback:
         return {
-            "ppm": cached_ppm,
-            "source": "aruco_locked",
+            "ppm": estimate_focal_ppm(image.shape, camera_distance_mm),
+            "source": "focal_estimated",
             "marker_corners": None,
-            "homography": cached_homography,
+            "homography": None,
         }
     return {
         "ppm": None,

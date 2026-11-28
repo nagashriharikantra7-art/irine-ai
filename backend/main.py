@@ -22,6 +22,7 @@ from backend.schemas import (
 )
 from config.settings import CUSTOM_MODEL_PATH, FALLBACK_MODEL_NAME, PROJECT_ROOT
 from src.pipeline import (
+    reset_live_tracker_state,
     run_live_frame,
     run_measurement_pipeline,
     run_sample_measurement_pipeline,
@@ -29,7 +30,7 @@ from src.pipeline import (
 
 MAX_IMAGE_BYTES = 25 * 1024 * 1024
 MAX_FRAME_BYTES = 10 * 1024 * 1024
-LIVE_FRAME_MAGIC = b"CUBX"
+LIVE_FRAME_MAGIC = b"IRNE"
 LIVE_FRAME_HEADER_BYTES = 12
 
 
@@ -51,7 +52,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(
-    title="Cubix-AI Measurement API",
+    title="Irine AI Measurement API",
     version="1.0.0",
     lifespan=lifespan,
 )
@@ -251,6 +252,7 @@ async def live(websocket: WebSocket) -> None:
         return
 
     await websocket.accept()
+    reset_live_tracker_state()
     try:
         while True:
             packet = await websocket.receive_bytes()

@@ -25,6 +25,34 @@ _CONSECUTIVE_YOLO_MISSES = 0
 _CONTOUR_FALLBACK_AFTER = 3
 _ACTIVE_MODEL_FILENAME: str | None = None
 _ACTIVE_MODEL_PATH: str | None = None
+_IGNORED_CLASSES = frozenset(
+    {"dining table", "chair", "couch", "bed", "tv"}
+)
+_MIN_MASK_AREA_FRACTION = 0.015
+_NMS_IOU_THRESHOLD = 0.45
+
+
+def _class_agnostic_nms(
+    detections: list[dict[str, Any]],
+    iou_threshold: float = _NMS_IOU_THRESHOLD,
+) -> list[dict[str, Any]]:
+    """Suppress overlapping duplicate boxes regardless of class label."""
+    if len(detections) <= 1:
+        return detections
+    ordered = sorted(
+        detections,
+        key=lambda item: float(item.get("confidence", 0.0)),
+        reverse=True,
+    )
+    kept: list[dict[str, Any]] = []
+    kept_boxes: list[tuple[int, int, int, int]] = []
+    for detection in ordered:
+        box = _box_from_mask(detection["mask"])
+        if any(_iou(box, prev_box) > iou_threshold for prev_box in kept_boxes):
+            continue
+        kept.append(detection)
+        kept_boxes.append(box)
+    return kept
 
 
 def _model_display_path(model_path: str | Path) -> str:
@@ -149,13 +177,15 @@ def _yolo_instances(
     track_ids = None if ids_value is None else _to_numpy(ids_value).reshape(-1)
     names = getattr(result, "names", {})
     height, width = image.shape[:2]
+    min_mask_pixels = max(1, int(round(_MIN_MASK_AREA_FRACTION * height * width)))
     detections: list[dict[str, Any]] = []
 
     for index, raw_mask in enumerate(raw_masks):
         mask = np.asarray(raw_mask > 0.5, dtype=np.uint8) * 255
         if mask.shape != (height, width):
             mask = cv2.resize(mask, (width, height), interpolation=cv2.INTER_NEAREST)
-        if cv2.countNonZero(mask) == 0:
+        mask_pixels = cv2.countNonZero(mask)
+        if mask_pixels == 0 or mask_pixels < min_mask_pixels:
             continue
         if marker_mask is not None and cv2.countNonZero(
             cv2.bitwise_and(mask, marker_mask)
@@ -169,6 +199,8 @@ def _yolo_instances(
         else:
             raw_class_name = class_id
         class_name = str(raw_class_name or "").strip() or "object"
+        if class_name.lower() in _IGNORED_CLASSES:
+            continue
         detection: dict[str, Any] = {
             "detection_source": "yolo",
             "class_id": class_id,
@@ -184,7 +216,7 @@ def _yolo_instances(
             if np.isfinite(track_id):
                 detection["track_id"] = int(track_id)
         detections.append(detection)
-    return detections
+    return _class_agnostic_nms(detections)
 
 
 def _contour_fallback(
@@ -415,6 +447,22 @@ def segment_objects(
         track=False,
         model_choice=model_choice,
     )
+
+
+def reset_tracker() -> None:
+    """Clear fallback and Ultralytics tracker state for a fresh live session."""
+    global _FALLBACK_TRACKS, _NEXT_FALLBACK_TRACK_ID, _CONSECUTIVE_YOLO_MISSES
+    with _INFERENCE_LOCK:
+        _FALLBACK_TRACKS.clear()
+        _NEXT_FALLBACK_TRACK_ID = 1_000_000
+        _CONSECUTIVE_YOLO_MISSES = 0
+        for choice in ("pretrained", "custom"):
+            try:
+                model = _load_model(choice)
+            except Exception:
+                continue
+            if hasattr(model, "predictor") and model.predictor is not None:
+                model.predictor = None
 
 
 def track_objects(

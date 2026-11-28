@@ -12,6 +12,7 @@ def test_estimate_dimensions_in_millimeters() -> None:
         "length": 100.0,
         "width": 50.0,
         "unit": "mm",
+        "accuracy_margin_mm": 0.5,
     }
 
 

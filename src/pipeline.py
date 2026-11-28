@@ -14,8 +14,6 @@ import numpy as np
 from config.calibration_config import (
     ARUCO_DICT_NAME,
     DEFAULT_MARKER_SIZE_MM,
-    SAMSUNG_S23_LENGTH_MM,
-    SAMSUNG_S23_WIDTH_MM,
 )
 from config.settings import (
     CUSTOM_MODEL_PATH,
@@ -25,9 +23,9 @@ from config.settings import (
     PROJECT_ROOT,
 )
 from dashboard.visualizations import draw_measurement_overlay
-from src.calibration import compute_reference_homography, get_pixels_per_metric
+from src.calibration import get_pixels_per_metric
 from src.contour_extraction import extract_primary_contour
-from src.dimension_estimation import estimate_dimensions
+from src.dimension_estimation import compute_accuracy_margin_mm, estimate_dimensions
 from src.geometry import fit_oriented_bounding_box
 from src.monocular_depth import (
     DEPTH_MODEL_LABEL,
@@ -37,6 +35,7 @@ from src.monocular_depth import (
 from src.preprocessing import denoise_image, load_image
 from src.segmentation import (
     get_active_model_path,
+    reset_tracker,
     segment_objects,
     track_objects,
 )
@@ -52,11 +51,33 @@ _LIVE_GEOMETRY_CACHE: dict[
 ] = {}
 _LIVE_OUTLIER_CACHE: dict[tuple[int, str], tuple[float, float]] = {}
 _LIVE_CONFIRMED_JUMPS: dict[tuple[int, str], tuple[float, float]] = {}
+_LIVE_TRACK_STATE: dict[tuple[int, str], dict[str, Any]] = {}
+_LIVE_FRAME_INDEX = 0
 _LIVE_DIMENSION_LOCK = threading.Lock()
 _EMA_ALPHA = 0.25
 _OUTLIER_THRESHOLD = 0.25
 _OUTLIER_CONSISTENCY = 0.1
 _LIVE_CACHE_LIMIT = 512
+_TRACK_TTL_FRAMES = 15
+_REASSOC_MAX_AGE_FRAMES = 5
+_REASSOC_MAX_DIST_PX = 45.0
+_REASSOC_MAX_AREA_DIFF = 0.25
+_VELOCITY_MAX_PX_PER_FRAME = 20.0
+_AREA_JUMP_THRESHOLD = 0.25
+_SETTLE_FRAMES_REQUIRED = 2
+
+
+def reset_live_tracker_state() -> None:
+    """Reset all per-track live smoothing caches and underlying tracker state."""
+    global _LIVE_FRAME_INDEX
+    with _LIVE_DIMENSION_LOCK:
+        _LIVE_DIMENSION_CACHE.clear()
+        _LIVE_GEOMETRY_CACHE.clear()
+        _LIVE_OUTLIER_CACHE.clear()
+        _LIVE_CONFIRMED_JUMPS.clear()
+        _LIVE_TRACK_STATE.clear()
+        _LIVE_FRAME_INDEX = 0
+    reset_tracker()
 
 
 def _encode_png(image: np.ndarray, *, image_is_rgb: bool = False) -> str:
@@ -125,8 +146,8 @@ def _validate_config(
     model_choice: str = "pretrained",
 ) -> None:
     """Validate shared settings for both image and live-frame measurement."""
-    if calibration_mode not in {"aruco", "manual"}:
-        raise ValueError("calibration_mode must be either 'aruco' or 'manual'.")
+    if calibration_mode not in {"aruco", "manual", "auto"}:
+        raise ValueError("calibration_mode must be 'aruco', 'manual', or 'auto'.")
     if model_choice not in {"pretrained", "custom"}:
         raise ValueError("model_choice must be either 'pretrained' or 'custom'.")
     if unit not in {"mm", "cm"}:
@@ -163,55 +184,26 @@ def _debug_status_line(
     detection_source: str,
     calibration_source: str,
     unit: str,
+    *,
+    ppm: float | None = None,
+    camera_distance_mm: float = 400.0,
+    latency_ms: float | None = None,
 ) -> str:
-    """Build the compact on-frame diagnostics line."""
+    """Build the single compact Irine AI on-frame status line."""
     if calibration_source.startswith("aruco"):
         calibration_label = "ArUco"
     elif calibration_source == "manual":
         calibration_label = "Manual"
-    elif calibration_source == "s23_reference":
-        calibration_label = "Samsung S23 assumed"
+    elif calibration_source == "focal_estimated":
+        calibration_label = f"Estimated ({int(round(camera_distance_mm))} mm dist)"
     else:
-        calibration_label = "Needed (S23 / ArUco / Manual)"
+        calibration_label = "Needed (ArUco / Manual)"
+    ppm_text = f" ({ppm:.1f} px/mm)" if ppm is not None else ""
+    latency_text = f" · {latency_ms:.0f} ms" if latency_ms is not None else ""
     return (
-        f"Model: {model_filename} | Source: {detection_source} | "
-        f"Calib: {calibration_label} | Unit: {unit}"
+        f"Irine AI · {model_filename} · Calib: {calibration_label}{ppm_text}"
+        f" · Unit: {unit}{latency_text}"
     )
-
-
-def _is_samsung_s23_reference(detection: dict[str, Any]) -> bool:
-    """Recognize the user-supplied Galaxy S23 through its COCO phone label."""
-    class_name = str(detection.get("class_name", "")).strip().lower()
-    return class_name in {"cell phone", "mobile phone", "smartphone"}
-
-
-def _s23_reference_calibration(
-    detections: list[dict[str, Any]],
-) -> tuple[np.ndarray | None, float | None]:
-    """Build a planar scale from a visible, face-up Galaxy S23 detection."""
-    expected_aspect = SAMSUNG_S23_LENGTH_MM / SAMSUNG_S23_WIDTH_MM
-    for entry in detections:
-        detection = entry["detection"]
-        geometry = entry["pixel_geometry"]
-        if not _is_samsung_s23_reference(detection):
-            continue
-        length_px = float(geometry["length_px"])
-        width_px = float(geometry["width_px"])
-        if width_px <= 0:
-            continue
-        if abs(length_px / width_px / expected_aspect - 1.0) > 0.3:
-            continue
-        homography = compute_reference_homography(
-            geometry["box_points"],
-            SAMSUNG_S23_LENGTH_MM,
-            SAMSUNG_S23_WIDTH_MM,
-        )
-        pixels_per_mm = (
-            length_px / SAMSUNG_S23_LENGTH_MM
-            + width_px / SAMSUNG_S23_WIDTH_MM
-        ) / 2.0
-        return homography, float(pixels_per_mm)
-    return None, None
 
 
 def _run_measurement_pipeline(
@@ -260,6 +252,9 @@ def _run_measurement_pipeline(
             else manual_ppm
         ),
         marker_size_mm=marker_size_mm,
+        use_scale_cache=False,
+        allow_focal_fallback=True,
+        camera_distance_mm=camera_distance_mm,
     )
     marker_corners = calibration["marker_corners"]
     if sample_mask is None:
@@ -302,14 +297,6 @@ def _run_measurement_pipeline(
     measurement_ppm = calibration["ppm"]
     measurement_homography = calibration.get("homography")
     measurement_source = str(calibration["source"])
-    if measurement_ppm is None and measurement_homography is None:
-        s23_homography, s23_ppm = _s23_reference_calibration(
-            prepared_detections
-        )
-        if s23_homography is not None and s23_ppm is not None:
-            measurement_ppm = s23_ppm
-            measurement_homography = s23_homography
-            measurement_source = "s23_reference"
 
     objects: list[dict[str, Any]] = []
     overlay_objects: list[dict[str, Any]] = []
@@ -350,7 +337,8 @@ def _run_measurement_pipeline(
             camera_distance_mm=camera_distance_mm,
             length_mm=geometry.get("length_mm"),
             width_mm=geometry.get("width_mm"),
-            prefer_rectified_dimensions=measurement_source == "s23_reference",
+            prefer_rectified_dimensions=False,
+            calibration_source=measurement_source,
         )
         tolerance = _tolerance_result(measurement, nominal, tolerances)
         item: dict[str, Any] = {
@@ -367,6 +355,7 @@ def _run_measurement_pipeline(
                 "width": measurement["width"],
                 "unit": unit,
             },
+            "accuracy_margin_mm": float(measurement["accuracy_margin_mm"]),
             "center": [float(value) for value in geometry["center"]],
             "box_points": [
                 [float(value) for value in point] for point in geometry["box_points"]
@@ -401,6 +390,7 @@ def _run_measurement_pipeline(
     )
     model_filename = Path(model_path).name
     detection_source = _aggregate_detection_source(detections)
+    latency_ms = (time.perf_counter() - started_at) * 1000.0
     annotated_rgb = draw_measurement_overlay(
         image,
         overlay_objects,
@@ -412,10 +402,12 @@ def _run_measurement_pipeline(
             detection_source,
             measurement_source,
             unit,
+            ppm=float(measurement_ppm) if measurement_ppm is not None else None,
+            camera_distance_mm=camera_distance_mm,
+            latency_ms=latency_ms,
         ),
         uncalibrated=measurement_ppm is None,
     )
-    latency_ms = (time.perf_counter() - started_at) * 1000.0
     overall_status = (
         "PASS"
         if objects and all(item["status"] == "PASS" for item in objects)
@@ -622,6 +614,142 @@ def _smooth_live_geometry(
     )
 
 
+def _prune_expired_tracks(frame_idx: int) -> None:
+    """Remove track state entries not seen for more than _TRACK_TTL_FRAMES."""
+    with _LIVE_DIMENSION_LOCK:
+        expired = [
+            key
+            for key, state in _LIVE_TRACK_STATE.items()
+            if frame_idx - int(state.get("last_seen", 0)) > _TRACK_TTL_FRAMES
+        ]
+        for key in expired:
+            _LIVE_TRACK_STATE.pop(key, None)
+            _LIVE_DIMENSION_CACHE.pop(key, None)
+            _LIVE_GEOMETRY_CACHE.pop(key, None)
+            _LIVE_OUTLIER_CACHE.pop(key, None)
+            _LIVE_CONFIRMED_JUMPS.pop(key, None)
+
+
+def _reassociate_track_if_needed(
+    track_id: int,
+    unit: str,
+    center: tuple[float, float],
+    area: float,
+    frame_idx: int,
+) -> None:
+    """Inherit smoothed dimensions from a recently vanished nearby track."""
+    key = (track_id, unit)
+    with _LIVE_DIMENSION_LOCK:
+        if key in _LIVE_DIMENSION_CACHE or key in _LIVE_TRACK_STATE:
+            return
+        best_key: tuple[int, str] | None = None
+        best_dist = float("inf")
+        for old_key, state in _LIVE_TRACK_STATE.items():
+            if old_key[1] != unit:
+                continue
+            age = frame_idx - int(state.get("last_seen", 0))
+            if not (0 < age <= _REASSOC_MAX_AGE_FRAMES):
+                continue
+            old_cx, old_cy = state["center"]
+            dist = float(np.hypot(center[0] - old_cx, center[1] - old_cy))
+            if dist > _REASSOC_MAX_DIST_PX:
+                continue
+            old_area = float(state["area"])
+            area_diff = abs(area - old_area) / max(old_area, 1e-6)
+            if area_diff > _REASSOC_MAX_AREA_DIFF:
+                continue
+            if dist < best_dist:
+                best_dist = dist
+                best_key = old_key
+        if best_key is not None:
+            old_dims = _LIVE_DIMENSION_CACHE.pop(best_key, None)
+            old_state = _LIVE_TRACK_STATE.pop(best_key, None)
+            _LIVE_GEOMETRY_CACHE.pop(best_key, None)
+            _LIVE_OUTLIER_CACHE.pop(best_key, None)
+            _LIVE_CONFIRMED_JUMPS.pop(best_key, None)
+            if old_dims is not None:
+                _LIVE_DIMENSION_CACHE[key] = old_dims
+            if old_state is not None:
+                _LIVE_TRACK_STATE[key] = {
+                    **old_state,
+                    "center": center,
+                    "area": area,
+                    "last_seen": frame_idx,
+                }
+
+
+def _update_track_motion_and_dimensions(
+    track_id: int,
+    unit: str,
+    center: tuple[float, float],
+    area: float,
+    raw_length: float,
+    raw_width: float,
+    frame_idx: int,
+) -> tuple[float, float, float]:
+    """Dampen motion-blur spikes and return (length, width, jitter_mm)."""
+    key = (track_id, unit)
+    unit_to_mm = 10.0 if unit == "cm" else 1.0
+    with _LIVE_DIMENSION_LOCK:
+        state = _LIVE_TRACK_STATE.get(key)
+        cached_dims = _LIVE_DIMENSION_CACHE.get(key)
+        if state is None:
+            _LIVE_TRACK_STATE[key] = {
+                "center": center,
+                "area": area,
+                "last_seen": frame_idx,
+                "settled_count": _SETTLE_FRAMES_REQUIRED,
+                "jitter_mm": 0.0,
+            }
+            freeze = False
+            jitter_mm = 0.0
+        else:
+            prev_cx, prev_cy = state["center"]
+            prev_area = float(state["area"])
+            dist = float(np.hypot(center[0] - prev_cx, center[1] - prev_cy))
+            area_diff = abs(area - prev_area) / max(prev_area, 1e-6)
+            is_fast_or_blurred = (
+                dist > _VELOCITY_MAX_PX_PER_FRAME
+                or area_diff > _AREA_JUMP_THRESHOLD
+            )
+            if is_fast_or_blurred:
+                settled_count = 0
+                freeze = cached_dims is not None
+            else:
+                settled_count = min(
+                    _SETTLE_FRAMES_REQUIRED,
+                    int(state.get("settled_count", 0)) + 1,
+                )
+                freeze = (
+                    settled_count < _SETTLE_FRAMES_REQUIRED
+                    and cached_dims is not None
+                )
+            prev_jitter = float(state.get("jitter_mm", 0.0))
+            if cached_dims is not None and not freeze:
+                frame_jitter_mm = max(
+                    abs(raw_length - cached_dims[0]),
+                    abs(raw_width - cached_dims[1]),
+                ) * unit_to_mm
+                jitter_mm = 0.3 * frame_jitter_mm + 0.7 * prev_jitter
+            else:
+                jitter_mm = prev_jitter
+            state["center"] = center
+            state["area"] = area
+            state["last_seen"] = frame_idx
+            state["settled_count"] = settled_count
+            state["jitter_mm"] = jitter_mm
+
+    if freeze and cached_dims is not None:
+        return cached_dims[0], cached_dims[1], jitter_mm
+    smoothed_length, smoothed_width = _smooth_dimensions(
+        track_id,
+        unit,
+        raw_length,
+        raw_width,
+    )
+    return smoothed_length, smoothed_width, jitter_mm
+
+
 def _aggregate_detection_source(detections: list[dict[str, Any]]) -> str:
     """Summarize which detector produced the objects in this frame."""
     sources = {str(item.get("detection_source", "unknown")) for item in detections}
@@ -667,6 +795,10 @@ def run_live_frame(
     )
 
     started_at = time.perf_counter()
+    with _LIVE_DIMENSION_LOCK:
+        global _LIVE_FRAME_INDEX
+        _LIVE_FRAME_INDEX += 1
+        frame_idx = _LIVE_FRAME_INDEX
     processed = (
         frame.copy()
         if denoise_method == "none"
@@ -677,6 +809,9 @@ def run_live_frame(
         mode=calibration_mode,
         manual_ppm=manual_ppm,
         marker_size_mm=marker_size_mm,
+        use_scale_cache=True,
+        allow_focal_fallback=True,
+        camera_distance_mm=camera_distance_mm,
     )
     marker_corners = calibration["marker_corners"]
     detections = track_objects(
@@ -713,14 +848,6 @@ def run_live_frame(
     measurement_ppm = calibration["ppm"]
     measurement_homography = calibration.get("homography")
     measurement_source = str(calibration["source"])
-    if measurement_ppm is None and measurement_homography is None:
-        s23_homography, s23_ppm = _s23_reference_calibration(
-            prepared_detections
-        )
-        if s23_homography is not None and s23_ppm is not None:
-            measurement_ppm = s23_ppm
-            measurement_homography = s23_homography
-            measurement_source = "s23_reference"
 
     objects: list[dict[str, Any]] = []
     raw_pixel_dimensions: dict[str, float] | None = None
@@ -752,6 +879,18 @@ def run_live_frame(
             float(np.max(points[:, 0])),
             float(np.max(points[:, 1])),
         ]
+        raw_center = (
+            float((bbox[0] + bbox[2]) * 0.5),
+            float((bbox[1] + bbox[3]) * 0.5),
+        )
+        raw_area = float(max(1.0, (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])))
+        _reassociate_track_if_needed(
+            track_id,
+            unit,
+            raw_center,
+            raw_area,
+            frame_idx,
+        )
         bbox, box_points, center = _smooth_live_geometry(
             track_id,
             unit,
@@ -778,11 +917,20 @@ def run_live_frame(
             ),
         }
         if measurement_ppm is None:
+            with _LIVE_DIMENSION_LOCK:
+                _LIVE_TRACK_STATE[track_id, unit] = {
+                    "center": raw_center,
+                    "area": raw_area,
+                    "last_seen": frame_idx,
+                    "settled_count": _SETTLE_FRAMES_REQUIRED,
+                    "jitter_mm": 0.0,
+                }
             objects.append(
                 {
                     **base_object,
                     "length": None,
                     "width": None,
+                    "accuracy_margin_mm": None,
                     "unit": unit,
                     "status": "UNCALIBRATED",
                     "ppm": None,
@@ -799,27 +947,39 @@ def run_live_frame(
             camera_distance_mm=camera_distance_mm,
             length_mm=geometry.get("length_mm"),
             width_mm=geometry.get("width_mm"),
-            prefer_rectified_dimensions=measurement_source == "s23_reference",
+            prefer_rectified_dimensions=False,
+            calibration_source=measurement_source,
         )
-        length, width = _smooth_dimensions(
+        length, width, jitter_mm = _update_track_motion_and_dimensions(
             track_id,
             unit,
+            raw_center,
+            raw_area,
             measurement["length"],
             measurement["width"],
+            frame_idx,
+        )
+        accuracy_margin_mm = compute_accuracy_margin_mm(
+            calibration_source=measurement_source,
+            jitter_mm=jitter_mm,
         )
         measurement["length"] = length
         measurement["width"] = width
+        measurement["accuracy_margin_mm"] = accuracy_margin_mm
         tolerance = _tolerance_result(measurement, nominal_dimensions, tolerance_values)
         objects.append(
             {
                 **base_object,
                 "length": length,
                 "width": width,
+                "accuracy_margin_mm": accuracy_margin_mm,
                 "unit": unit,
                 "status": tolerance["overall_status"],
                 "ppm": float(measurement_ppm),
             },
         )
+
+    _prune_expired_tracks(frame_idx)
 
     model_path = (
         str(detections[0].get("model_path"))

@@ -1,4 +1,4 @@
-"""Pydantic request and response models for the Cubix-AI API."""
+"""Pydantic request and response models for the Irine AI API."""
 
 from typing import Literal
 
@@ -63,6 +63,7 @@ class MeasuredObject(BaseModel):
     track_id: int | None = None
     pixel_dimensions: PixelDimensions
     dimensions: PhysicalDimensions
+    accuracy_margin_mm: float = 0.5
     center: list[float]
     box_points: list[list[float]]
     polygon: list[list[float]]
@@ -133,7 +134,7 @@ class MeasurementFormConfig(BaseModel):
 
     model_choice: Literal["pretrained", "custom"] = "pretrained"
     estimate_distance: bool = False
-    calibration_mode: Literal["aruco", "manual"] = "aruco"
+    calibration_mode: Literal["aruco", "manual", "auto"] = "aruco"
     manual_ppm: float = Field(default=5.0, gt=0)
     calibration_multiplier: float = Field(default=1.0, gt=0)
     object_height_mm: float = Field(default=0.0, ge=0)

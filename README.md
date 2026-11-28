@@ -1,4 +1,4 @@
-# Cubix-AI — Automated Object Dimension Measurement Using Computer Vision and Geometry
+# Irine AI — Precision Computer Vision Metrology
 
 Pipeline: Preprocessing -> ArUco/Manual Calibration -> YOLO26 Segmentation
 -> Contour & minAreaRect -> 2D mm/cm Conversion -> Tolerance Check -> Dashboard

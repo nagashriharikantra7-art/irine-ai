@@ -135,20 +135,24 @@ def draw_measurement_overlay(
         measurement = detection.get("measurement", detection)
         unit = str(measurement.get("unit", "mm"))
         status = detection.get("status")
-        if status is None:
-            status = detection.get("tolerance_result", {}).get("overall_status", "N/A")
+        margin_mm = detection.get("accuracy_margin_mm") or measurement.get("accuracy_margin_mm") or 0.5
+        margin_text = (
+            f"+/- {float(margin_mm) / 10.0:.2f} cm"
+            if unit == "cm"
+            else f"+/- {float(margin_mm):.1f} mm"
+        )
         if status == "UNCALIBRATED":
             lines = [
                 _format_class_name(detection.get("class_name", "Object")),
                 "Calibration needed",
-                "Show S23 / ArUco or set Manual PPM",
+                "Show ArUco or set Manual PPM",
             ]
         else:
             lines = [
                 _format_class_name(detection.get("class_name", "Object")),
                 f"Length: {_format_dimension(measurement.get('length'), unit)}",
                 f"Breadth: {_format_dimension(measurement.get('width'), unit)}",
-                f"Status: {status}",
+                f"Precision: {margin_text}",
             ]
         _draw_label(annotated, lines, tuple(label_anchor), color)
 
@@ -241,21 +245,19 @@ def _draw_tracked_hud(
     measured_width = measurement.get("width")
     class_name = _format_class_name(detection.get("class_name", "object"))
     uncalibrated = length is None or measured_width is None
+    margin_mm = detection.get("accuracy_margin_mm") or measurement.get("accuracy_margin_mm") or 0.5
     if uncalibrated:
-        dim_text = "CALIBRATION NEEDED"
+        label = f"{class_name} | CALIBRATION NEEDED"
     else:
-        dim_text = f"{float(length):.1f} x {float(measured_width):.1f} {unit}"
-    status = str(
-        detection.get(
-            "status",
-            detection.get("tolerance_result", {}).get("overall_status", "N/A"),
+        margin_text = (
+            f"accuracy +/- {float(margin_mm) / 10.0:.2f} cm"
+            if unit == "cm"
+            else f"accuracy +/- {float(margin_mm):.1f} mm"
         )
-    ).upper()
-    label = (
-        f"{class_name} | {dim_text}"
-        if uncalibrated
-        else f"{class_name} | {dim_text} | {status}"
-    )
+        label = (
+            f"{class_name} | {float(length):.1f} x {float(measured_width):.1f} "
+            f"| {margin_text}"
+        )
 
     font = cv2.FONT_HERSHEY_DUPLEX
     scale = 0.52
@@ -271,33 +273,26 @@ def _draw_tracked_hud(
     if pill_y < 4:
         pill_y = int(np.clip(y_min + 8, 4, max(4, height - pill_h - 4)))
 
-    # Leader line from centroid to TOP-LEFT corner of pill
-    leader_target = (pill_x, pill_y)
+    # Leader line from centroid to nearest edge of pill
+    leader_x = int(np.clip(center[0], pill_x + 10, pill_x + pill_w - 10))
+    leader_y = pill_y + pill_h if (pill_y + pill_h // 2) < center[1] else pill_y
+    leader_target = (leader_x, leader_y)
     cv2.line(image, center, leader_target, (8, 10, 12), 4, cv2.LINE_AA)
     cv2.line(image, center, leader_target, color, 2, cv2.LINE_AA)
 
-    # Centroid dot: dark outer ring + color fill
-    cv2.circle(image, center, 9, (8, 10, 12), -1, cv2.LINE_AA)
-    cv2.circle(image, center, 6, color, -1, cv2.LINE_AA)
+    # Glowing centroid dot: outer halo + dark ring + color fill
+    cv2.circle(image, center, 11, color, 1, cv2.LINE_AA)
+    cv2.circle(image, center, 8, (8, 10, 12), -1, cv2.LINE_AA)
+    cv2.circle(image, center, 5, color, -1, cv2.LINE_AA)
 
-    # Pill fill
-    pill_fill = (
-        (0, 210, 255)
-        if uncalibrated
-        else color
-        if status != "FAIL"
-        else (40, 35, 220)
-    )
+    # Pill fill (clean metrology accent colors, no FAIL red)
+    pill_fill = (0, 210, 255) if uncalibrated else color
     tl = (pill_x, pill_y)
     br = (pill_x + pill_w, pill_y + pill_h)
     cv2.rectangle(image, tl, br, pill_fill, cv2.FILLED, cv2.LINE_AA)
     cv2.rectangle(image, tl, br, (240, 248, 255), 1, cv2.LINE_AA)
 
-    text_color = (
-        (12, 16, 20)
-        if uncalibrated or status != "FAIL"
-        else (255, 255, 255)
-    )
+    text_color = (12, 16, 20)
     cv2.putText(
         image,
         label,

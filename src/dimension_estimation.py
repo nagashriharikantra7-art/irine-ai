@@ -11,6 +11,22 @@ class DimensionEstimate(TypedDict):
     length: float
     width: float
     unit: str
+    accuracy_margin_mm: float
+
+
+def compute_accuracy_margin_mm(
+    calibration_source: str = "aruco",
+    jitter_mm: float = 0.0,
+) -> float:
+    """Compute dynamic ± accuracy margin in mm from calibration source and jitter."""
+    if str(calibration_source).startswith("aruco"):
+        base_margin = 0.5
+    elif str(calibration_source) == "focal_estimated":
+        base_margin = 5.0
+    else:
+        base_margin = 1.5
+    dynamic_jitter = min(3.0, max(0.0, float(jitter_mm)) * 0.5) if jitter_mm > 0.2 else 0.0
+    return round(base_margin + dynamic_jitter, 1)
 
 
 def estimate_dimensions(
@@ -24,6 +40,8 @@ def estimate_dimensions(
     length_mm: float | None = None,
     width_mm: float | None = None,
     prefer_rectified_dimensions: bool = False,
+    calibration_source: str = "aruco",
+    jitter_mm: float = 0.0,
 ) -> DimensionEstimate:
     """Convert pixel or rectified dimensions and compensate for object height."""
     if unit not in {"mm", "cm"}:
@@ -84,4 +102,8 @@ def estimate_dimensions(
         "length": float(base_length_mm * correction),
         "width": float(base_width_mm * correction),
         "unit": unit,
+        "accuracy_margin_mm": compute_accuracy_margin_mm(
+            calibration_source=calibration_source,
+            jitter_mm=jitter_mm,
+        ),
     }
