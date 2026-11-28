@@ -1,4 +1,4 @@
-"""FastAPI endpoints for InspectAI measurement and inspection history."""
+"""FastAPI endpoints for 2D measurement, live tracking, and inspection history."""
 
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -28,6 +28,19 @@ from src.pipeline import (
 )
 
 MAX_IMAGE_BYTES = 25 * 1024 * 1024
+MAX_FRAME_BYTES = 10 * 1024 * 1024
+LIVE_FRAME_MAGIC = b"CUBX"
+LIVE_FRAME_HEADER_BYTES = 12
+
+
+def _unpack_live_frame_packet(packet: bytes) -> tuple[int | None, bytes]:
+    """Extract an optional monotonic frame ID from a versioned binary packet."""
+    if not packet.startswith(LIVE_FRAME_MAGIC):
+        return None, packet
+    if len(packet) < LIVE_FRAME_HEADER_BYTES:
+        raise ValueError("Malformed live-frame packet header.")
+    frame_id = int.from_bytes(packet[4:LIVE_FRAME_HEADER_BYTES], "big")
+    return frame_id, packet[LIVE_FRAME_HEADER_BYTES:]
 
 
 @asynccontextmanager
@@ -38,7 +51,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(
-    title="InspectAI Measurement API",
+    title="Cubix-AI Measurement API",
     version="1.0.0",
     lifespan=lifespan,
 )
@@ -51,19 +64,16 @@ app.add_middleware(
 )
 
 
-def _current_model() -> tuple[str, bool]:
-    """Resolve the preferred checkpoint and report whether it is on disk."""
-    if CUSTOM_MODEL_PATH.is_file():
-        return str(CUSTOM_MODEL_PATH), True
-    fallback = Path(FALLBACK_MODEL_NAME)
-    if not fallback.is_absolute():
-        fallback = PROJECT_ROOT / fallback
-    return FALLBACK_MODEL_NAME, fallback.is_file()
+def _model_readiness() -> tuple[str, bool]:
+    """Report the default pretrained model and whether local weights exist."""
+    model_path = Path(FALLBACK_MODEL_NAME)
+    if not model_path.is_absolute():
+        model_path = PROJECT_ROOT / model_path
+    return FALLBACK_MODEL_NAME, model_path.is_file() or CUSTOM_MODEL_PATH.is_file()
 
 
 def _build_config(
     calibration_mode: str,
-    model_mode: str,
     manual_ppm: float,
     marker_size_mm: float,
     unit: str,
@@ -71,41 +81,39 @@ def _build_config(
     denoise_method: str,
     nominal_length: float,
     nominal_width: float,
-    nominal_height: float | None,
     length_neg_tol: float,
     length_pos_tol: float,
     width_neg_tol: float,
     width_pos_tol: float,
-    height_neg_tol: float,
-    height_pos_tol: float,
+    calibration_multiplier: float = 1.0,
+    object_height_mm: float = 0.0,
+    camera_distance_mm: float = 400.0,
+    model_choice: str = "pretrained",
 ) -> tuple[MeasurementFormConfig, dict[str, float], dict[str, Any]]:
     """Validate form values and produce pipeline-ready dimensions/tolerances."""
     try:
         config = MeasurementFormConfig(
+            model_choice=model_choice,
             calibration_mode=calibration_mode,
-            model_mode=model_mode,
             manual_ppm=manual_ppm,
+            calibration_multiplier=calibration_multiplier,
+            object_height_mm=object_height_mm,
+            camera_distance_mm=camera_distance_mm,
             marker_size_mm=marker_size_mm,
             unit=unit,
             conf_threshold=conf_threshold,
             denoise_method=denoise_method,
             nominal_length=nominal_length,
             nominal_width=nominal_width,
-            nominal_height=nominal_height,
             length_neg_tol=length_neg_tol,
             length_pos_tol=length_pos_tol,
             width_neg_tol=width_neg_tol,
             width_pos_tol=width_pos_tol,
-            height_neg_tol=height_neg_tol,
-            height_pos_tol=height_pos_tol,
         )
     except ValidationError as error:
         raise HTTPException(status_code=422, detail=error.errors()) from error
 
-    nominal = {
-        "length": config.nominal_length,
-        "width": config.nominal_width,
-    }
+    nominal = {"length": config.nominal_length, "width": config.nominal_width}
     tolerances: dict[str, Any] = {
         "length": {
             "neg_tol": config.length_neg_tol,
@@ -116,12 +124,6 @@ def _build_config(
             "pos_tol": config.width_pos_tol,
         },
     }
-    if config.nominal_height is not None:
-        nominal["height"] = config.nominal_height
-        tolerances["height"] = {
-            "neg_tol": config.height_neg_tol,
-            "pos_tol": config.height_pos_tol,
-        }
     return config, nominal, tolerances
 
 
@@ -135,9 +137,12 @@ def _run_pipeline(
     try:
         return run_measurement_pipeline(
             image_bytes,
+            model_choice=config.model_choice,
             calibration_mode=config.calibration_mode,
-            model_mode=config.model_mode,
             manual_ppm=config.manual_ppm,
+            calibration_multiplier=config.calibration_multiplier,
+            object_height_mm=config.object_height_mm,
+            camera_distance_mm=config.camera_distance_mm,
             marker_size_mm=config.marker_size_mm,
             unit=config.unit,
             conf_threshold=config.conf_threshold,
@@ -161,11 +166,7 @@ def _live_parameters(
         config = MeasurementFormConfig.model_validate(values)
     except ValidationError as error:
         raise ValueError(str(error)) from error
-
-    nominal = {
-        "length": config.nominal_length,
-        "width": config.nominal_width,
-    }
+    nominal = {"length": config.nominal_length, "width": config.nominal_width}
     tolerances: dict[str, Any] = {
         "length": {
             "neg_tol": config.length_neg_tol,
@@ -176,27 +177,21 @@ def _live_parameters(
             "pos_tol": config.width_pos_tol,
         },
     }
-    if config.nominal_height is not None:
-        nominal["height"] = config.nominal_height
-        tolerances["height"] = {
-            "neg_tol": config.height_neg_tol,
-            "pos_tol": config.height_pos_tol,
-        }
     return config, nominal, tolerances
 
 
 @app.get("/api/health", response_model=HealthResponse)
 def health() -> HealthResponse:
-    """Report API health and whether a segmentation checkpoint is local."""
-    model_source, model_ready = _current_model()
+    """Report API health and local segmentation-weight availability."""
+    model_source, model_ready = _model_readiness()
     return HealthResponse(
         api_ready=True,
         model_ready=model_ready,
         model_source=model_source,
         detail=(
-            "Model weights are available locally."
+            "Segmentation weights are available locally."
             if model_ready
-            else "Fallback weights download on the first inference request."
+            else "Segmentation weights will be downloaded on the first inference request."
         ),
     )
 
@@ -204,22 +199,22 @@ def health() -> HealthResponse:
 @app.post("/api/measure", response_model=MeasurementResponse)
 async def measure(
     image: Annotated[UploadFile, File(...)],
+    model_choice: Annotated[str, Form()] = "pretrained",
     calibration_mode: Annotated[str, Form()] = "aruco",
-    model_mode: Annotated[str, Form()] = "universal",
     manual_ppm: Annotated[float, Form()] = 5.0,
     marker_size_mm: Annotated[float, Form()] = 50.0,
     unit: Annotated[str, Form()] = "mm",
-    conf_threshold: Annotated[float, Form()] = 0.25,
+    conf_threshold: Annotated[float, Form()] = 0.15,
     denoise_method: Annotated[str, Form()] = "bilateral",
     nominal_length: Annotated[float, Form()] = 100.0,
     nominal_width: Annotated[float, Form()] = 50.0,
-    nominal_height: Annotated[float | None, Form()] = None,
     length_neg_tol: Annotated[float, Form()] = 2.0,
     length_pos_tol: Annotated[float, Form()] = 2.0,
     width_neg_tol: Annotated[float, Form()] = 2.0,
     width_pos_tol: Annotated[float, Form()] = 2.0,
-    height_neg_tol: Annotated[float, Form()] = 2.0,
-    height_pos_tol: Annotated[float, Form()] = 2.0,
+    calibration_multiplier: Annotated[float, Form()] = 1.0,
+    object_height_mm: Annotated[float, Form(ge=0)] = 0.0,
+    camera_distance_mm: Annotated[float, Form(gt=0)] = 400.0,
 ) -> dict[str, Any]:
     """Measure an uploaded image using multipart form controls."""
     image_bytes = await image.read(MAX_IMAGE_BYTES + 1)
@@ -227,7 +222,6 @@ async def measure(
         raise HTTPException(status_code=413, detail="Image upload exceeds 25 MB.")
     config, nominal, tolerances = _build_config(
         calibration_mode,
-        model_mode,
         manual_ppm,
         marker_size_mm,
         unit,
@@ -235,80 +229,21 @@ async def measure(
         denoise_method,
         nominal_length,
         nominal_width,
-        nominal_height,
         length_neg_tol,
         length_pos_tol,
         width_neg_tol,
         width_pos_tol,
-        height_neg_tol,
-        height_pos_tol,
+        calibration_multiplier,
+        object_height_mm,
+        camera_distance_mm,
+        model_choice,
     )
     return _run_pipeline(image_bytes, config, nominal, tolerances)
 
 
-@app.post("/api/measure-frame")
-async def measure_frame(
-    image: Annotated[UploadFile, File(...)],
-    calibration_mode: Annotated[str, Form()] = "aruco",
-    model_mode: Annotated[str, Form()] = "universal",
-    manual_ppm: Annotated[float, Form()] = 5.0,
-    marker_size_mm: Annotated[float, Form()] = 50.0,
-    unit: Annotated[str, Form()] = "mm",
-    conf_threshold: Annotated[float, Form()] = 0.25,
-    denoise_method: Annotated[str, Form()] = "none",
-    nominal_length: Annotated[float, Form()] = 100.0,
-    nominal_width: Annotated[float, Form()] = 50.0,
-    nominal_height: Annotated[float | None, Form()] = None,
-    length_neg_tol: Annotated[float, Form()] = 2.0,
-    length_pos_tol: Annotated[float, Form()] = 2.0,
-    width_neg_tol: Annotated[float, Form()] = 2.0,
-    width_pos_tol: Annotated[float, Form()] = 2.0,
-    height_neg_tol: Annotated[float, Form()] = 2.0,
-    height_pos_tol: Annotated[float, Form()] = 2.0,
-) -> dict[str, Any]:
-    """Process a single webcam frame and return JSON tracking + dimensions without base64."""
-    frame_bytes = await image.read(10 * 1024 * 1024 + 1)
-    if len(frame_bytes) > 10 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Frame upload exceeds 10 MB.")
-    encoded = np.frombuffer(frame_bytes, dtype=np.uint8)
-    frame = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
-    if frame is None:
-        raise HTTPException(status_code=422, detail="Unable to decode image frame.")
-    # Resize to 640px width for speed
-    h, w = frame.shape[:2]
-    if w > 640:
-        scale = 640 / w
-        frame = cv2.resize(frame, (640, int(h * scale)), interpolation=cv2.INTER_AREA)
-    config, nominal, tolerances = _build_config(
-        calibration_mode, model_mode, manual_ppm, marker_size_mm, unit,
-        conf_threshold, denoise_method, nominal_length, nominal_width, nominal_height,
-        length_neg_tol, length_pos_tol, width_neg_tol, width_pos_tol,
-        height_neg_tol, height_pos_tol,
-    )
-    try:
-        result = await run_in_threadpool(
-            run_live_frame,
-            frame,
-            calibration_mode=config.calibration_mode,
-            manual_ppm=config.manual_ppm,
-            marker_size_mm=config.marker_size_mm,
-            unit=config.unit,
-            conf_threshold=config.conf_threshold,
-            denoise_method=config.denoise_method,
-            nominal=nominal,
-            tolerances=tolerances,
-            model_mode=config.model_mode,
-        )
-    except (ValueError, FileNotFoundError) as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
-    except RuntimeError as error:
-        raise HTTPException(status_code=503, detail=str(error)) from error
-    return result
-
-
 @app.websocket("/ws/live")
 async def live(websocket: WebSocket) -> None:
-    """Receive JPEG webcam frames and return tracked dimensions as JSON."""
+    """Receive webcam JPEG frames and return tracked 2D dimensions."""
     try:
         config, nominal, tolerances = _live_parameters(websocket.query_params)
     except ValueError as error:
@@ -318,38 +253,61 @@ async def live(websocket: WebSocket) -> None:
     await websocket.accept()
     try:
         while True:
-            frame_bytes = await websocket.receive_bytes()
-            if not frame_bytes or len(frame_bytes) > 10 * 1024 * 1024:
+            packet = await websocket.receive_bytes()
+            try:
+                frame_id, frame_bytes = _unpack_live_frame_packet(packet)
+            except ValueError as error:
+                await websocket.send_json({"error": str(error)})
+                continue
+            if not frame_bytes or len(frame_bytes) > MAX_FRAME_BYTES:
                 await websocket.send_json(
-                    {"error": "Live frame must be non-empty and at most 10 MB."}
+                    {
+                        "error": "Live frame must be non-empty and at most 10 MB.",
+                        "frame_id": frame_id,
+                    }
                 )
                 continue
-            encoded = np.frombuffer(frame_bytes, dtype=np.uint8)
-            frame = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+            frame = cv2.imdecode(
+                np.frombuffer(frame_bytes, dtype=np.uint8),
+                cv2.IMREAD_COLOR,
+            )
             if frame is None:
-                await websocket.send_json({"error": "Unable to decode live frame."})
+                await websocket.send_json(
+                    {"error": "Unable to decode live frame.", "frame_id": frame_id}
+                )
                 continue
-            h, w = frame.shape[:2]
-            if w > 640:
-                scale = 640 / w
-                frame = cv2.resize(frame, (640, int(h * scale)), interpolation=cv2.INTER_AREA)
+            height, width = frame.shape[:2]
+            if width > 640:
+                resized_height = max(1, round(height * 640 / width))
+                frame = cv2.resize(
+                    frame,
+                    (640, resized_height),
+                    interpolation=cv2.INTER_AREA,
+                )
             try:
                 result = await run_in_threadpool(
                     run_live_frame,
                     frame,
+                    model_choice=config.model_choice,
+                    estimate_distance=config.estimate_distance,
                     calibration_mode=config.calibration_mode,
                     manual_ppm=config.manual_ppm,
+                    calibration_multiplier=config.calibration_multiplier,
+                    object_height_mm=config.object_height_mm,
+                    camera_distance_mm=config.camera_distance_mm,
                     marker_size_mm=config.marker_size_mm,
                     unit=config.unit,
                     conf_threshold=config.conf_threshold,
                     denoise_method=config.denoise_method,
                     nominal=nominal,
                     tolerances=tolerances,
-                    model_mode=config.model_mode,
                 )
             except (ValueError, FileNotFoundError, RuntimeError) as error:
-                await websocket.send_json({"error": str(error)})
+                await websocket.send_json(
+                    {"error": str(error), "frame_id": frame_id}
+                )
                 break
+            result["frame_id"] = frame_id
             await websocket.send_json(result)
     except WebSocketDisconnect:
         return
@@ -357,27 +315,26 @@ async def live(websocket: WebSocket) -> None:
 
 @app.get("/api/sample", response_model=MeasurementResponse)
 def sample(
+    model_choice: str = Query(default="pretrained"),
     calibration_mode: str = Query(default="aruco"),
-    model_mode: str = Query(default="universal"),
     manual_ppm: float = Query(default=5.0),
     marker_size_mm: float = Query(default=50.0),
     unit: str = Query(default="mm"),
-    conf_threshold: float = Query(default=0.25),
+    conf_threshold: float = Query(default=0.15),
     denoise_method: str = Query(default="bilateral"),
     nominal_length: float = Query(default=100.0),
     nominal_width: float = Query(default=50.0),
-    nominal_height: float | None = Query(default=None),
     length_neg_tol: float = Query(default=2.0),
     length_pos_tol: float = Query(default=2.0),
     width_neg_tol: float = Query(default=2.0),
     width_pos_tol: float = Query(default=2.0),
-    height_neg_tol: float = Query(default=2.0),
-    height_pos_tol: float = Query(default=2.0),
+    calibration_multiplier: float = Query(default=1.0),
+    object_height_mm: float = Query(default=0.0, ge=0),
+    camera_distance_mm: float = Query(default=400.0, gt=0),
 ) -> dict[str, Any]:
     """Generate and measure the built-in marker-and-rectangle demo."""
     config, nominal, tolerances = _build_config(
         calibration_mode,
-        model_mode,
         manual_ppm,
         marker_size_mm,
         unit,
@@ -385,19 +342,23 @@ def sample(
         denoise_method,
         nominal_length,
         nominal_width,
-        nominal_height,
         length_neg_tol,
         length_pos_tol,
         width_neg_tol,
         width_pos_tol,
-        height_neg_tol,
-        height_pos_tol,
+        calibration_multiplier,
+        object_height_mm,
+        camera_distance_mm,
+        model_choice,
     )
     try:
         return run_sample_measurement_pipeline(
+            model_choice=config.model_choice,
             calibration_mode=config.calibration_mode,
-            model_mode=config.model_mode,
             manual_ppm=config.manual_ppm,
+            calibration_multiplier=config.calibration_multiplier,
+            object_height_mm=config.object_height_mm,
+            camera_distance_mm=config.camera_distance_mm,
             marker_size_mm=config.marker_size_mm,
             unit=config.unit,
             conf_threshold=config.conf_threshold,
@@ -405,7 +366,7 @@ def sample(
             nominal=nominal,
             tolerances=tolerances,
         )
-    except RuntimeError as error:
+    except (ValueError, RuntimeError) as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
 
 

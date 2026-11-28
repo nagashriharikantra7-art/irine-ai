@@ -1,4 +1,4 @@
-"""Pydantic request and response models for the InspectAI API."""
+"""Pydantic request and response models for the Cubix-AI API."""
 
 from typing import Literal
 
@@ -20,7 +20,6 @@ class ToleranceConfig(BaseModel):
 
     length: ToleranceBounds
     width: ToleranceBounds
-    height: ToleranceBounds | None = None
 
 
 class DimensionToleranceResult(BaseModel):
@@ -37,7 +36,6 @@ class ToleranceResult(BaseModel):
 
     dimensions: dict[str, DimensionToleranceResult]
     overall_status: InspectionStatus
-    unmeasured_dimensions: list[str] = Field(default_factory=list)
 
 
 class PixelDimensions(BaseModel):
@@ -48,11 +46,10 @@ class PixelDimensions(BaseModel):
 
 
 class PhysicalDimensions(BaseModel):
-    """Measured physical dimensions in the selected unit."""
+    """Measured planar dimensions in the selected unit."""
 
     length: float
     width: float
-    height: float | None = None
     unit: MeasurementUnit
 
 
@@ -62,6 +59,8 @@ class MeasuredObject(BaseModel):
     class_id: int
     class_name: str
     confidence: float
+    detection_source: str
+    track_id: int | None = None
     pixel_dimensions: PixelDimensions
     dimensions: PhysicalDimensions
     center: list[float]
@@ -74,17 +73,22 @@ class MeasuredObject(BaseModel):
 class CalibrationMetadata(BaseModel):
     """Active scale and optional ArUco marker coordinates."""
 
-    ppm: float
+    ppm: float | None
     source: str
     marker_corners: list[list[float]] | None = None
+    homography: list[list[float]] | None = None
 
 
 class MeasurementResponse(BaseModel):
     """Full pipeline result, including images encoded as base64 PNGs."""
 
     objects: list[MeasuredObject]
+    model_filename: str
+    model_path: str
+    detection_source: str
     overall_status: InspectionStatus
     calibration: CalibrationMetadata
+    raw_pixel_dimensions: PixelDimensions | None = None
     latency_ms: float
     original_image_base64: str
     annotated_image_base64: str
@@ -99,7 +103,6 @@ class InspectionHistoryCreate(BaseModel):
     object_class: str
     length: float = Field(ge=0)
     width: float = Field(ge=0)
-    height: float | None = Field(default=None, ge=0)
     unit: MeasurementUnit
     status: InspectionStatus
 
@@ -128,19 +131,20 @@ class HealthResponse(BaseModel):
 class MeasurementFormConfig(BaseModel):
     """Measurement options accepted as multipart form parameters."""
 
+    model_choice: Literal["pretrained", "custom"] = "pretrained"
+    estimate_distance: bool = False
     calibration_mode: Literal["aruco", "manual"] = "aruco"
-    model_mode: Literal["universal", "custom"] = "universal"
     manual_ppm: float = Field(default=5.0, gt=0)
+    calibration_multiplier: float = Field(default=1.0, gt=0)
+    object_height_mm: float = Field(default=0.0, ge=0)
+    camera_distance_mm: float = Field(default=400.0, gt=0)
     marker_size_mm: float = Field(default=50.0, gt=0)
     unit: MeasurementUnit = "mm"
-    conf_threshold: float = Field(default=0.25, ge=0, le=1)
+    conf_threshold: float = Field(default=0.15, ge=0, le=1)
     denoise_method: Literal["bilateral", "gaussian", "none"] = "bilateral"
     nominal_length: float = Field(default=100.0, gt=0)
     nominal_width: float = Field(default=50.0, gt=0)
-    nominal_height: float | None = Field(default=None, gt=0)
     length_neg_tol: float = Field(default=2.0, ge=0)
     length_pos_tol: float = Field(default=2.0, ge=0)
     width_neg_tol: float = Field(default=2.0, ge=0)
     width_pos_tol: float = Field(default=2.0, ge=0)
-    height_neg_tol: float = Field(default=2.0, ge=0)
-    height_pos_tol: float = Field(default=2.0, ge=0)

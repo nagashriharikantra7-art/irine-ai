@@ -1,7 +1,8 @@
 export type Unit = "mm" | "cm";
 export type Status = "PASS" | "FAIL";
+export type LiveStatus = Status | "UNCALIBRATED";
 export type CalibrationMode = "aruco" | "manual";
-export type ModelMode = "universal" | "custom";
+export type ModelChoice = "pretrained" | "custom";
 
 export interface DimensionTolerance {
   lower_limit: number;
@@ -13,18 +14,18 @@ export interface DimensionTolerance {
 export interface ToleranceResult {
   dimensions: Record<string, DimensionTolerance>;
   overall_status: Status;
-  unmeasured_dimensions?: string[];
 }
 
 export interface MeasurementObject {
   class_id: number;
   class_name: string;
   confidence: number;
+  detection_source: string;
+  track_id?: number;
   pixel_dimensions: { length_px: number; width_px: number };
   dimensions: {
     length: number;
     width: number;
-    height: number | null;
     unit: Unit;
   };
   center: number[];
@@ -36,12 +37,17 @@ export interface MeasurementObject {
 
 export interface MeasurementResponse {
   objects: MeasurementObject[];
+  model_filename: string;
+  model_path: string;
+  detection_source: string;
   overall_status: Status;
   calibration: {
-    ppm: number;
+    ppm: number | null;
     source: string;
     marker_corners: number[][] | null;
+    homography: number[][] | null;
   };
+  raw_pixel_dimensions: { length_px: number; width_px: number } | null;
   latency_ms: number;
   original_image_base64: string;
   annotated_image_base64: string;
@@ -49,28 +55,40 @@ export interface MeasurementResponse {
 
 export interface LiveTrackedObject {
   track_id: number;
+  class_id: number;
   class_name: string;
   confidence: number;
+  detection_source: string;
   box_points: number[][];
+  polygon: number[][];
   bbox: number[];
   center: number[];
-  length: number;
-  width: number;
-  height: number | null;
+  length: number | null;
+  width: number | null;
+  pixel_dimensions: { length_px: number; width_px: number };
+  distance_mm: number | null;
   unit: Unit;
-  status: Status;
-  ppm: number;
+  status: LiveStatus;
+  ppm: number | null;
 }
 
 export interface LiveFrameResponse {
+  frame_id?: number | null;
   objects: LiveTrackedObject[];
-  ppm: number;
+  model_filename: string;
+  model_path: string;
+  detection_source: string;
+  depth_model: string | null;
+  distance_error?: string | null;
+  ppm: number | null;
   calibration_source: string;
+  calibration_locked: boolean;
   marker_corners: number[][] | null;
+  homography: number[][] | null;
   latency_ms: number;
-  fps?: number;
   frame_width: number;
   frame_height: number;
+  raw_pixel_dimensions: { length_px: number; width_px: number } | null;
   error?: string;
 }
 
@@ -80,7 +98,6 @@ export interface InspectionHistoryRecord {
   object_class: string;
   length: number;
   width: number;
-  height: number | null;
   unit: Unit;
   status: Status;
 }
@@ -99,16 +116,17 @@ export interface Tolerance {
 
 export interface InspectionSettings {
   unit: Unit;
+  modelChoice: ModelChoice;
+  estimateDistance: boolean;
   calibrationMode: CalibrationMode;
-  modelMode: ModelMode;
   manualPpm: number;
+  calibrationMultiplier: number;
+  objectHeightMm: number;
+  cameraDistanceMm: number;
   markerSizeMm: number;
   confidence: number;
   nominalLength: number;
   nominalWidth: number;
-  nominalHeight: number;
-  checkHeight: boolean;
   lengthTolerance: Tolerance;
   widthTolerance: Tolerance;
-  heightTolerance: Tolerance;
 }

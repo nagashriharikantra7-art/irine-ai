@@ -1,3 +1,4 @@
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -9,214 +10,328 @@ from src import segmentation
 
 
 def _result(
-    masks: np.ndarray,
+    masks: np.ndarray | None,
     class_ids: list[int] | None = None,
     confidences: list[float] | None = None,
-    names: dict[int, str] | None = None,
+    track_ids: list[int] | None = None,
+    class_names: dict[int, str] | None = None,
 ) -> SimpleNamespace:
-    """Create a small Ultralytics-like result object for model-free tests."""
-    count = len(masks)
+    """Create an Ultralytics-like result for model-independent tests."""
+    count = 0 if masks is None else len(masks)
+    boxes = SimpleNamespace(
+        cls=np.asarray(class_ids or [0] * count, dtype=np.float32),
+        conf=np.asarray(confidences or [0.9] * count, dtype=np.float32),
+        id=None if track_ids is None else np.asarray(track_ids, dtype=np.float32),
+    )
     return SimpleNamespace(
-        masks=SimpleNamespace(data=masks),
-        boxes=SimpleNamespace(
-            cls=np.asarray(class_ids or [0] * count, dtype=np.float32),
-            conf=np.asarray(confidences or [0.9] * count, dtype=np.float32),
-        ),
-        names=names or {0: "bottle"},
+        masks=None if masks is None else SimpleNamespace(data=masks),
+        boxes=boxes,
+        names=class_names or {0: "bottle"},
     )
 
 
-def test_universal_returns_common_yolo_segmentation(monkeypatch) -> None:
-    image = np.zeros((20, 30, 3), dtype=np.uint8)
-    mask = np.zeros((20, 30), dtype=np.float32)
-    mask[5:15, 8:22] = 1
-    result = _result(mask[np.newaxis], names={0: "bottle"})
-    model = SimpleNamespace(predict=lambda **_: [result])
-    model_names = []
+@pytest.mark.parametrize(
+    ("model_choice", "custom_exists"),
+    [("custom", True), ("pretrained", True), ("pretrained", False)],
+)
+def test_model_loader_respects_model_choice(
+    monkeypatch,
+    tmp_path,
+    model_choice: str,
+    custom_exists: bool,
+) -> None:
+    custom_path = tmp_path / "best.pt"
+    if custom_exists:
+        custom_path.touch()
+    model_names: list[str] = []
 
-    def load_model(name: str, model_type: str = "yolo"):
-        model_names.append((name, model_type))
-        return model
+    def fake_yolo(name: str):
+        model_names.append(name)
+        return object()
 
-    monkeypatch.setattr(segmentation, "_load_model", load_model)
+    monkeypatch.setitem(sys.modules, "ultralytics", SimpleNamespace(YOLO=fake_yolo))
+    monkeypatch.setattr(segmentation, "CUSTOM_MODEL_PATH", custom_path)
+    monkeypatch.setattr(segmentation, "FALLBACK_MODEL_NAME", "yolo26n-seg.pt")
+    monkeypatch.setattr(segmentation, "_ACTIVE_MODEL_FILENAME", None)
+    monkeypatch.setattr(segmentation, "_ACTIVE_MODEL_PATH", None)
+    segmentation._load_model.cache_clear()
+    try:
+        segmentation._load_model(model_choice)
+    finally:
+        segmentation._load_model.cache_clear()
 
-    detections = segmentation.segment_objects(image)
-
-    assert model_names == [("yolo26n-seg.pt", "yolo")]
-    assert len(detections) == 1
-    assert detections[0]["class_name"] == "bottle"
-    assert detections[0]["mask"].dtype == np.uint8
-    assert set(np.unique(detections[0]["mask"])) == {0, 255}
-    assert detections[0]["polygon"].ndim == 2
-
-
-def test_unknown_yolo_class_triggers_center_prompted_fastsam(monkeypatch) -> None:
-    image = np.zeros((20, 30, 3), dtype=np.uint8)
-    yolo_result = _result(
-        np.ones((1, 20, 30), dtype=np.float32),
-        class_ids=[0],
-        names={0: "unknown gadget"},
+    expected = str(custom_path) if model_choice == "custom" else "yolo26n-seg.pt"
+    assert model_names == [expected]
+    assert segmentation.get_active_model_filename() == (
+        "best.pt" if model_choice == "custom" else "yolo26n-seg.pt"
     )
-    prompted_mask = np.zeros((20, 30), dtype=np.float32)
-    prompted_mask[5:16, 8:23] = 1
-    oversized_mask = np.ones((20, 30), dtype=np.float32)
-    fastsam_result = _result(
-        np.stack([prompted_mask, oversized_mask]),
-        confidences=[0.8, 0.99],
-    )
-    calls: list[tuple[str, dict]] = []
+
+
+def test_segment_objects_uses_yolo_and_resizes_binary_masks(monkeypatch) -> None:
+    image = np.zeros((40, 60, 3), dtype=np.uint8)
+    mask = np.zeros((1, 20, 30), dtype=np.float32)
+    mask[0, 5:15, 8:22] = 1
+    result = _result(mask)
+    calls: list[dict] = []
 
     class FakeModel:
-        def __init__(self, source: str):
-            self.source = source
-
         def predict(self, **kwargs):
-            calls.append((self.source, kwargs))
-            return [yolo_result] if self.source == "yolo26n-seg.pt" else [fastsam_result]
-
-    monkeypatch.setattr(
-        segmentation,
-        "_load_model",
-        lambda source, model_type="yolo": FakeModel(source),
-    )
-
-    detections = segmentation.segment_objects(image)
-
-    assert len(detections) == 1
-    assert detections[0]["class_id"] == 0
-    assert detections[0]["class_name"] == "object"
-    assert calls[1][1]["points"] == [[15, 10]]
-    assert calls[1][1]["labels"] == [1]
-    assert np.count_nonzero(detections[0]["mask"]) / detections[0]["mask"].size <= 0.8
-
-
-def test_fastsam_masks_overlapping_exclusion_polygon_are_removed(monkeypatch) -> None:
-    image = np.zeros((30, 30, 3), dtype=np.uint8)
-    prompt_mask = np.zeros((30, 30), dtype=np.float32)
-    prompt_mask[5:25, 5:25] = 1
-    result = _result(prompt_mask[np.newaxis])
-
-    class FakeModel:
-        def predict(self, **_):
+            calls.append(kwargs)
             return [result]
 
+    model_choices: list[str] = []
     monkeypatch.setattr(
         segmentation,
         "_load_model",
-        lambda source, model_type="yolo": (
-            SimpleNamespace(predict=lambda **_: [])
-            if model_type == "yolo"
-            else FakeModel()
-        ),
+        lambda choice="pretrained": model_choices.append(choice) or FakeModel(),
     )
-    marker_polygon = np.array([[14, 14], [18, 14], [18, 18], [14, 18]])
+    detections = segmentation.segment_objects(image)
 
-    detections = segmentation.segment_objects(
-        image,
-        exclude_polygon=marker_polygon,
-    )
-
-    assert detections == []
-
-
-def test_custom_mode_preserves_custom_class_name(monkeypatch, tmp_path) -> None:
-    weights = tmp_path / "best.pt"
-    weights.write_bytes(b"weights")
-    image = np.zeros((20, 20, 3), dtype=np.uint8)
-    mask = np.zeros((20, 20), dtype=np.float32)
-    mask[4:16, 4:16] = 1
-    model = SimpleNamespace(
-        predict=lambda **_: [
-            _result(mask[np.newaxis], names={0: "custom bracket"})
-        ]
-    )
-    monkeypatch.setattr(segmentation, "CUSTOM_MODEL_PATH", weights)
-    monkeypatch.setattr(
-        segmentation,
-        "_load_model",
-        lambda source, model_type="yolo": model,
-    )
-
-    detections = segmentation.segment_objects(image, model_mode="custom")
-
+    assert calls[0]["source"] is image
+    assert model_choices == ["pretrained"]
+    assert calls[0]["conf"] == 0.15
+    assert calls[0]["retina_masks"] is True
     assert len(detections) == 1
-    assert detections[0]["class_name"] == "custom bracket"
+    assert detections[0]["class_name"] == "bottle"
+    assert detections[0]["mask"].shape == image.shape[:2]
+    assert detections[0]["mask"].dtype == np.uint8
+    assert set(np.unique(detections[0]["mask"])) == {0, 255}
+    assert np.asarray(detections[0]["polygon"]).ndim == 2
+    assert detections[0]["detection_source"] == "yolo"
 
 
-def test_custom_mode_errors_when_weights_are_missing(monkeypatch, tmp_path) -> None:
+def test_marker_overlapping_yolo_detection_is_excluded(monkeypatch) -> None:
+    image = np.zeros((40, 40, 3), dtype=np.uint8)
+    mask = np.zeros((1, 40, 40), dtype=np.float32)
+    mask[0, 5:25, 5:25] = 1
+    result = _result(mask)
+
+    class FakeModel:
+        def predict(self, **_kwargs):
+            return [result]
+
+    monkeypatch.setattr(segmentation, "_load_model", lambda *_args: FakeModel())
     monkeypatch.setattr(
         segmentation,
         "CUSTOM_MODEL_PATH",
-        tmp_path / "missing-best.pt",
+        segmentation.PROJECT_ROOT / "missing-best.pt",
+    )
+    marker_polygon = np.array([[10, 10], [20, 10], [20, 20], [10, 20]])
+
+    assert segmentation.segment_objects(
+        image,
+        exclude_polygon=marker_polygon,
+    ) == []
+
+
+def test_custom_model_miss_tries_pretrained_yolo_before_contours(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    image = np.zeros((40, 60, 3), dtype=np.uint8)
+    custom_path = tmp_path / "best.pt"
+    custom_path.touch()
+    mask = np.zeros((1, 40, 60), dtype=np.float32)
+    mask[0, 5:25, 10:40] = 1
+    calls: list[tuple[str, dict]] = []
+
+    class EmptyModel:
+        def predict(self, **kwargs):
+            calls.append(("custom", kwargs))
+            return [_result(None)]
+
+    class FallbackModel:
+        def predict(self, **kwargs):
+            calls.append(("fallback", kwargs))
+            return [_result(mask)]
+
+    monkeypatch.setattr(segmentation, "CUSTOM_MODEL_PATH", custom_path)
+    monkeypatch.setattr(segmentation, "FALLBACK_MODEL_NAME", "yolo26n-seg.pt")
+    monkeypatch.setattr(segmentation, "_load_model", lambda *_args: EmptyModel())
+    monkeypatch.setattr(segmentation, "_load_fallback_model", FallbackModel)
+
+    detections = segmentation.segment_objects(
+        image,
+        conf_threshold=0.15,
+        model_choice="custom",
     )
 
-    with pytest.raises(FileNotFoundError, match="Custom segmentation weights not found"):
-        segmentation.segment_objects(
-            np.zeros((10, 10, 3), dtype=np.uint8),
-            model_mode="custom",
-        )
+    assert [name for name, _ in calls] == ["custom", "fallback"]
+    assert calls[1][1]["conf"] == 0.15
+    assert calls[1][1]["retina_masks"] is True
+    assert detections[0]["detection_source"] == "yolo"
+    assert detections[0]["model_path"] == "yolo26n-seg.pt"
 
 
-def test_track_objects_uses_persistent_ids_and_smooths_boxes(monkeypatch) -> None:
+def test_custom_model_does_not_run_pretrained_model_for_generic_labels(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    image = np.zeros((100, 100, 3), dtype=np.uint8)
+    custom_path = tmp_path / "best.pt"
+    custom_path.touch()
+    custom_mask = np.zeros((1, 100, 100), dtype=np.float32)
+    custom_mask[0, 20:60, 20:60] = 1
+    pretrained_calls: list[str] = []
+
+    class CustomModel:
+        def predict(self, **_kwargs):
+            return [_result(custom_mask, class_names={0: "object"})]
+
+    def load_model(model_choice="pretrained"):
+        assert model_choice == "custom"
+        return CustomModel()
+
+    monkeypatch.setattr(segmentation, "CUSTOM_MODEL_PATH", custom_path)
+    monkeypatch.setattr(segmentation, "_load_model", load_model)
+
+    def unexpected_fallback():
+        pretrained_calls.append("called")
+        raise AssertionError("Pretrained lookup should not run for custom detections.")
+
+    monkeypatch.setattr(segmentation, "_load_fallback_model", unexpected_fallback)
+
+    detections = segmentation.segment_objects(image, model_choice="custom")
+
+    expected_mask = (custom_mask[0] > 0.5).astype(np.uint8) * 255
+    assert detections[0]["class_name"] == "object"
+    assert np.array_equal(detections[0]["mask"], expected_mask)
+    assert detections[0]["polygon"] == segmentation._mask_polygon(expected_mask)
+    assert detections[0]["model_path"] == str(custom_path)
+    assert pretrained_calls == []
+
+
+def test_empty_yolo_class_name_is_replaced_with_object(monkeypatch) -> None:
+    image = np.zeros((40, 60, 3), dtype=np.uint8)
+    mask = np.zeros((1, 40, 60), dtype=np.float32)
+    mask[0, 5:25, 10:40] = 1
+    result = _result(mask, class_names={0: "   "})
+
+    class FakeModel:
+        def predict(self, **_kwargs):
+            return [result]
+
+    monkeypatch.setattr(segmentation, "_load_model", lambda *_args: FakeModel())
+    monkeypatch.setattr(
+        segmentation,
+        "CUSTOM_MODEL_PATH",
+        segmentation.PROJECT_ROOT / "missing-best.pt",
+    )
+
+    detections = segmentation.segment_objects(image)
+
+    assert detections[0]["class_name"] == "object"
+
+
+def test_contour_fallback_runs_only_when_yolo_returns_no_object(monkeypatch) -> None:
+    image = np.full((160, 200, 3), 235, dtype=np.uint8)
+    cv2.rectangle(image, (55, 45), (150, 120), (35, 35, 35), thickness=-1)
+    calls = {"predict": 0}
+
+    class EmptyModel:
+        def predict(self, **_kwargs):
+            calls["predict"] += 1
+            return [_result(None)]
+
+    monkeypatch.setattr(segmentation, "_load_model", lambda *_args: EmptyModel())
+    monkeypatch.setattr(
+        segmentation,
+        "CUSTOM_MODEL_PATH",
+        segmentation.PROJECT_ROOT / "missing-best.pt",
+    )
+    detections = segmentation.segment_objects(image)
+
+    assert calls["predict"] == 1
+    assert detections
+    assert all(item["class_name"] == "object" for item in detections)
+    assert detections[0]["mask"].shape == image.shape[:2]
+    assert detections[0]["polygon"]
+    assert detections[0]["detection_source"] == "contour_fallback"
+
+
+def test_tracker_calls_yolo_persistently_and_preserves_track_ids(monkeypatch) -> None:
     image = np.zeros((20, 20, 3), dtype=np.uint8)
-    model = SimpleNamespace(names={0: "bottle"})
-    boxes = iter(([2, 2, 12, 12], [4, 4, 14, 14]))
+    mask = np.zeros((1, 20, 20), dtype=np.float32)
+    mask[0, 3:14, 3:14] = 1
+    result = _result(mask, track_ids=[7])
 
-    def track(_frame, **kwargs):
-        assert kwargs == {"persist": True, "conf": 0.25, "verbose": False}
-        mask = np.zeros((1, 20, 20), dtype=np.float32)
-        mask[0, 3:14, 3:14] = 1
-        return [
-            SimpleNamespace(
-                masks=SimpleNamespace(data=mask),
-                boxes=SimpleNamespace(
-                    cls=np.array([0]),
-                    conf=np.array([0.9]),
-                    id=np.array([7]),
-                    xyxy=np.asarray([next(boxes)], dtype=np.float32),
-                ),
-                names={0: "bottle"},
-            )
-        ]
+    class FakeModel:
+        def track(self, received_frame, **kwargs):
+            assert received_frame is image
+            assert kwargs == {
+                "persist": True,
+                "tracker": "bytetrack.yaml",
+                "conf": 0.15,
+                "verbose": False,
+                "retina_masks": True,
+            }
+            return [result]
 
-    model.track = track
-    monkeypatch.setattr(segmentation, "_load_model", lambda *_args, **_kwargs: model)
-    monkeypatch.setattr(segmentation, "_TRACK_STATE", {})
-
+    monkeypatch.setattr(segmentation, "_load_model", lambda *_args: FakeModel())
+    monkeypatch.setattr(
+        segmentation,
+        "CUSTOM_MODEL_PATH",
+        segmentation.PROJECT_ROOT / "missing-best.pt",
+    )
     first = segmentation.track_objects(image)
     second = segmentation.track_objects(image)
 
     assert first[0]["track_id"] == second[0]["track_id"] == 7
-    assert second[0]["bbox"] == pytest.approx((2.9, 2.9, 12.9, 12.9))
-    assert second[0]["mask"].shape == image.shape[:2]
 
 
-def test_track_objects_derives_bbox_for_fastsam_masks(monkeypatch) -> None:
-    image = np.zeros((20, 20, 3), dtype=np.uint8)
-    mask = np.zeros((20, 20), dtype=np.uint8)
-    mask[4:15, 6:18] = 255
-    fastsam_instance = {
-        "class_id": 0,
-        "class_name": "object",
-        "confidence": 0.9,
-        "mask": mask,
-        "polygon": np.array([[6, 4], [17, 4], [17, 14], [6, 14]]),
-    }
-
-    class EmptyModel:
-        def track(self, *_args, **_kwargs):
-            return []
-
-    monkeypatch.setattr(segmentation, "_TRACK_STATE", {})
-    monkeypatch.setattr(segmentation, "_load_model", lambda *_args, **_kwargs: EmptyModel())
+def test_contour_fallback_tracking_reuses_id_for_overlapping_boxes(monkeypatch) -> None:
+    image = np.full((160, 200, 3), 235, dtype=np.uint8)
+    model = SimpleNamespace(track=lambda *_args, **_kwargs: [_result(None)])
+    monkeypatch.setattr(segmentation, "_load_model", lambda *_args: model)
     monkeypatch.setattr(
         segmentation,
-        "_run_fastsam",
-        lambda *_args, **_kwargs: [fastsam_instance.copy()],
+        "CUSTOM_MODEL_PATH",
+        segmentation.PROJECT_ROOT / "missing-best.pt",
     )
+    monkeypatch.setattr(segmentation, "_FALLBACK_TRACKS", {})
+    monkeypatch.setattr(segmentation, "_NEXT_FALLBACK_TRACK_ID", 1_000_000)
+    monkeypatch.setattr(segmentation, "_CONSECUTIVE_YOLO_MISSES", 0)
 
-    detections = segmentation.track_objects(image)
+    cv2.rectangle(image, (55, 45), (150, 120), (35, 35, 35), thickness=-1)
+    assert segmentation.track_objects(image) == []
+    assert segmentation.track_objects(image) == []
+    first = segmentation.track_objects(image)
+    moved = np.full_like(image, 235)
+    cv2.rectangle(moved, (57, 46), (152, 121), (35, 35, 35), thickness=-1)
+    second = segmentation.track_objects(moved)
 
-    assert detections[0]["bbox"] == (6.0, 4.0, 17.0, 14.0)
-    assert detections[0]["center"] == (11.5, 9.0)
-    assert detections[0]["track_id"] > 0
+    assert first
+    assert second
+    assert first[0]["track_id"] == second[0]["track_id"]
+
+
+def test_tracking_fallback_waits_for_three_misses_and_resets_on_yolo(monkeypatch) -> None:
+    image = np.full((160, 200, 3), 235, dtype=np.uint8)
+    cv2.rectangle(image, (55, 45), (150, 120), (35, 35, 35), thickness=-1)
+    mask = np.zeros((1, 160, 200), dtype=np.float32)
+    mask[0, 45:121, 55:151] = 1
+    results = [_result(None), _result(None), _result(None), _result(mask, track_ids=[7])]
+
+    class Model:
+        def track(self, *_args, **_kwargs):
+            return [results.pop(0)]
+
+    monkeypatch.setattr(segmentation, "_load_model", lambda *_args: Model())
+    monkeypatch.setattr(
+        segmentation,
+        "CUSTOM_MODEL_PATH",
+        segmentation.PROJECT_ROOT / "missing-best.pt",
+    )
+    monkeypatch.setattr(segmentation, "_CONSECUTIVE_YOLO_MISSES", 0)
+    monkeypatch.setattr(segmentation, "_FALLBACK_TRACKS", {})
+
+    assert segmentation.track_objects(image) == []
+    assert segmentation.track_objects(image) == []
+    fallback = segmentation.track_objects(image)
+    recovered = segmentation.track_objects(image)
+
+    assert fallback
+    assert fallback[0]["detection_source"] == "contour_fallback"
+    assert recovered[0]["detection_source"] == "yolo"
+    assert recovered[0]["track_id"] == 7
+    assert segmentation._CONSECUTIVE_YOLO_MISSES == 0

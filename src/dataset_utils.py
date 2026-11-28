@@ -30,7 +30,6 @@ GROUND_TRUTH_COLUMNS = (
     "annotation_path",
     "actual_length",
     "actual_width",
-    "actual_height",
     "camera_distance",
     "lighting_condition",
     "orientation",
@@ -66,8 +65,7 @@ def evaluate_dataset_csv(
 
     CSV image paths may be absolute or relative to the CSV file. Ground-truth
     dimensions are interpreted as millimeters; rows without a measurable
-    object or labeled dimensions are listed in ``skipped_images``. Height is
-    evaluated only when both the row and a depth-capable measurement provide it.
+    object or labeled dimensions are listed in ``skipped_images``.
     A fixed symmetric ``DEFAULT_TOLERANCE_MM`` is used for tolerance agreement.
 
     This evaluator is intended for measurement validation such as the VGM
@@ -146,7 +144,6 @@ def evaluate_dataset_csv(
             for dimension, column in (
                 ("length", "actual_length"),
                 ("width", "actual_width"),
-                ("height", "actual_height"),
             ):
                 value = (row.get(column) or "").strip()
                 if value:
@@ -156,8 +153,6 @@ def evaluate_dataset_csv(
                             f"Row {row_number} has invalid {column}: {value!r}."
                         )
                     truth_values[dimension] = actual_value
-                    if dimension == "height" and measured["height"] is not None:
-                        predicted_values["height"] = measured["height"]
 
             shared_predictions = {
                 key: value for key, value in predicted_values.items() if key in truth_values

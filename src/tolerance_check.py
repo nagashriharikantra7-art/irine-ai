@@ -53,13 +53,13 @@ def evaluate_tolerance(
     nominal: dict[str, float],
     tolerances: dict[str, object],
 ) -> ToleranceEvaluation:
-    """Evaluate length, width, and optional height against nominal limits.
+    """Evaluate length and width against nominal limits.
 
     Each tolerance may be a symmetric number, or a mapping with ``neg_tol``
     and ``pos_tol`` values. An asymmetric ``{"neg_tol": ..., "pos_tol": ...}``
     mapping may also be used for every provided measurement.
     """
-    allowed_dimensions = ("length", "width", "height")
+    allowed_dimensions = ("length", "width")
     unknown_dimensions = set(measured) - {*allowed_dimensions, "unit"}
     if unknown_dimensions:
         raise ValueError(f"Unsupported measured dimensions: {sorted(unknown_dimensions)}")

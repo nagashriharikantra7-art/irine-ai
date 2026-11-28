@@ -1,1 +1,1 @@
-"""FastAPI backend for InspectAI."""
+"""FastAPI backend for Cubix-AI."""

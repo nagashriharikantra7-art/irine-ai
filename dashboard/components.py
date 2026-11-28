@@ -7,7 +7,13 @@ from typing import Any
 import streamlit as st
 
 from config.calibration_config import DEFAULT_MANUAL_PPM, DEFAULT_MARKER_SIZE_MM
-from config.settings import DEFAULT_CONFIDENCE, DEFAULT_NOMINAL_MM, DEFAULT_TOLERANCE_MM
+from config.settings import (
+    CUSTOM_MODEL_PATH,
+    DEFAULT_CONFIDENCE,
+    DEFAULT_NOMINAL_MM,
+    DEFAULT_TOLERANCE_MM,
+    FALLBACK_MODEL_NAME,
+)
 
 
 def render_sidebar_controls() -> dict[str, Any]:
@@ -23,6 +29,15 @@ def render_sidebar_controls() -> dict[str, Any]:
         calibration_label = st.radio(
             "Calibration mode",
             ("ArUco Marker", "Manual PPM"),
+        )
+        model_choice = st.selectbox(
+            "Segmentation model",
+            ("pretrained", "custom"),
+            format_func=lambda choice: (
+                f"Pretrained ({FALLBACK_MODEL_NAME}; COCO names)"
+                if choice == "pretrained"
+                else f"Custom ({CUSTOM_MODEL_PATH.name})"
+            ),
         )
 
         calibration_mode = (
@@ -45,20 +60,38 @@ def render_sidebar_controls() -> dict[str, Any]:
                 value=float(DEFAULT_MANUAL_PPM),
                 step=0.1,
             )
-
-        model_label = st.selectbox(
-            "Segmentation model",
-            (
-                "Universal Any-Object (YOLO + FastSAM)",
-                "Custom Trained (best.pt)",
-            ),
-            key="model_mode",
+        calibration_multiplier = st.slider(
+            "Calibration multiplier",
+            min_value=0.5,
+            max_value=1.5,
+            value=1.0,
+            step=0.005,
+            format="%.3f",
+            help="Trim measured dimensions against a ruler or caliper.",
         )
-        model_mode = "universal" if model_label.startswith("Universal") else "custom"
+        object_height_mm = st.number_input(
+            "Object height",
+            min_value=0.0,
+            value=0.0,
+            step=1.0,
+            help="Approximate height above the calibrated table plane.",
+        )
+        camera_distance_mm = st.number_input(
+            "Camera distance",
+            min_value=1.0,
+            value=400.0,
+            step=10.0,
+        )
+        model_filename = (
+            FALLBACK_MODEL_NAME
+            if model_choice == "pretrained"
+            else CUSTOM_MODEL_PATH.name
+        )
+        st.caption(f"Selected weights: {model_filename}")
 
         confidence = st.slider(
             "YOLO confidence threshold",
-            min_value=0.0,
+            min_value=0.05,
             max_value=1.0,
             value=float(DEFAULT_CONFIDENCE),
             step=0.05,
@@ -101,43 +134,16 @@ def render_sidebar_controls() -> dict[str, Any]:
                 )
             tolerances[dimension] = {"neg_tol": neg_tol, "pos_tol": pos_tol}
 
-        check_height = st.checkbox("Check height", value=False)
-        if check_height:
-            nominal["height"] = st.number_input(
-                "Height",
-                min_value=0.1,
-                value=50.0,
-                step=1.0,
-            )
-            negative, positive = st.columns(2)
-            with negative:
-                height_neg_tol = st.number_input(
-                    "Height - tolerance",
-                    min_value=0.0,
-                    value=float(DEFAULT_TOLERANCE_MM),
-                    step=0.1,
-                    key="height_neg_tol",
-                )
-            with positive:
-                height_pos_tol = st.number_input(
-                    "Height + tolerance",
-                    min_value=0.0,
-                    value=float(DEFAULT_TOLERANCE_MM),
-                    step=0.1,
-                    key="height_pos_tol",
-                )
-            tolerances["height"] = {
-                "neg_tol": height_neg_tol,
-                "pos_tol": height_pos_tol,
-            }
-
     return {
         "input_mode": input_mode,
         "unit": unit,
+        "model_choice": model_choice,
         "calibration_mode": calibration_mode,
-        "model_mode": model_mode,
         "marker_size_mm": float(marker_size_mm),
         "manual_ppm": float(manual_ppm),
+        "calibration_multiplier": float(calibration_multiplier),
+        "object_height_mm": float(object_height_mm),
+        "camera_distance_mm": float(camera_distance_mm),
         "confidence": float(confidence),
         "denoise": denoise,
         "nominal": nominal,
@@ -153,15 +159,16 @@ def render_metrics_panel(
 ) -> None:
     """Render measurement cards and a prominent inspection verdict."""
     unit = str(measurement.get("unit", "mm"))
-    height = measurement.get("height")
+    calibration_source = str(calibration_info.get("source", "needed"))
+    calibration_label = (
+        "Samsung S23 assumed"
+        if calibration_source == "s23_reference"
+        else calibration_source.replace("_", " ").title()
+    )
     values = (
         ("Length", _format_measurement(measurement.get("length"), unit)),
-        ("Width", _format_measurement(measurement.get("width"), unit)),
-        (
-            "Height",
-            _format_measurement(height, unit) if height is not None else "N/A (2D RGB)",
-        ),
-        ("Pixels per metric", _format_measurement(calibration_info.get("ppm"), "px/mm")),
+        ("Breadth", _format_measurement(measurement.get("width"), unit)),
+        ("Calibration", calibration_label),
         ("Inference latency", f"{latency_ms:.1f} ms"),
     )
     columns = st.columns(len(values))

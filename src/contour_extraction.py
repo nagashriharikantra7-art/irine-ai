@@ -17,6 +17,8 @@ def extract_primary_contour(
         raise ValueError("min_area must be a finite non-negative value.")
 
     binary_mask = np.where(mask > 0, 255, 0).astype(np.uint8)
+    erosion_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    binary_mask = cv2.erode(binary_mask, erosion_kernel, iterations=1)
     found = cv2.findContours(
         binary_mask.copy(), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
     )
@@ -26,4 +28,6 @@ def extract_primary_contour(
     ]
     if not qualifying:
         return None
-    return max(qualifying, key=cv2.contourArea)
+    contour = max(qualifying, key=cv2.contourArea)
+    perimeter = cv2.arcLength(contour, True)
+    return cv2.approxPolyDP(contour, 0.002 * perimeter, True)

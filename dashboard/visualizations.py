@@ -12,16 +12,16 @@ _PALETTE = (
     (200, 180, 30),
 )
 _TRACK_PALETTE = (
-    (0, 230, 255),    # cyan
-    (255, 50, 220),   # hot magenta
-    (50, 255, 100),   # neon green
-    (255, 180, 0),    # amber
-    (120, 80, 255),   # violet
-    (255, 60, 60),    # red-orange
-    (40, 200, 255),   # sky blue
-    (200, 255, 40),   # chartreuse
-    (255, 140, 200),  # pink
-    (80, 255, 220),   # teal
+    (255, 230, 0),
+    (220, 50, 255),
+    (100, 255, 50),
+    (50, 80, 255),
+    (0, 255, 255),
+    (255, 80, 180),
+    (255, 200, 40),
+    (40, 255, 200),
+    (180, 140, 255),
+    (220, 255, 80),
 )
 
 
@@ -35,13 +35,20 @@ def _format_dimension(value: object, unit: str) -> str:
         return "N/A"
 
 
+def _format_class_name(value: object) -> str:
+    """Normalize detector labels for clear, consistent display."""
+    words = " ".join(str(value or "object").replace("_", " ").replace("-", " ").split())
+    return words.title()
+
+
 def draw_measurement_overlay(
     image: np.ndarray,
     detections: list[dict],
     marker_corners: np.ndarray | None = None,
     calibration_locked: bool = False,
     pixels_per_mm: float | None = None,
-    fps: float | None = None,
+    debug_status: str | None = None,
+    uncalibrated: bool = False,
 ) -> np.ndarray:
     """Draw masks, contours, oriented boxes, labels, and an optional marker.
 
@@ -85,6 +92,13 @@ def draw_measurement_overlay(
                 cv2.CHAIN_APPROX_SIMPLE,
             )
             contour = max(contours, key=cv2.contourArea) if contours else None
+        polygon = detection.get("polygon")
+        if (
+            contour is None
+            and polygon is not None
+            and np.asarray(polygon).size
+        ):
+            contour = np.asarray(polygon, dtype=np.int32).reshape(-1, 1, 2)
         if contour is not None and np.asarray(contour).size:
             cv2.drawContours(annotated, [np.asarray(contour).astype(np.int32)], -1, color, 2)
 
@@ -95,6 +109,8 @@ def draw_measurement_overlay(
             points = np.rint(np.asarray(box_points).reshape(-1, 2)).astype(np.int32)
             if len(points) == 4:
                 cv2.polylines(annotated, [points], True, color, 2)
+                for point in points:
+                    cv2.circle(annotated, tuple(point), 3, (245, 250, 255), -1, cv2.LINE_AA)
                 min_x, min_y = points.min(axis=0)
                 max_x, max_y = points.max(axis=0)
                 cv2.rectangle(
@@ -121,14 +137,19 @@ def draw_measurement_overlay(
         status = detection.get("status")
         if status is None:
             status = detection.get("tolerance_result", {}).get("overall_status", "N/A")
-        lines = [
-            str(detection.get("class_name", "Object")),
-            f"Length: {_format_dimension(measurement.get('length'), unit)}",
-            f"Width: {_format_dimension(measurement.get('width'), unit)}",
-        ]
-        if measurement.get("height") is not None:
-            lines.append(f"Height: {_format_dimension(measurement['height'], unit)}")
-        lines.append(f"Status: {status}")
+        if status == "UNCALIBRATED":
+            lines = [
+                _format_class_name(detection.get("class_name", "Object")),
+                "Calibration needed",
+                "Show S23 / ArUco or set Manual PPM",
+            ]
+        else:
+            lines = [
+                _format_class_name(detection.get("class_name", "Object")),
+                f"Length: {_format_dimension(measurement.get('length'), unit)}",
+                f"Breadth: {_format_dimension(measurement.get('width'), unit)}",
+                f"Status: {status}",
+            ]
         _draw_label(annotated, lines, tuple(label_anchor), color)
 
     if marker_corners is not None:
@@ -142,21 +163,43 @@ def draw_measurement_overlay(
 
     if calibration_locked:
         _draw_scale_indicator(annotated, pixels_per_mm)
-
-    if fps is not None and fps > 0:
-        fps_label = f"{fps:.1f} FPS"
-        cv2.putText(
-            annotated,
-            fps_label,
-            (width - 90, 24),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.52,
-            (160, 240, 80),
-            1,
-            cv2.LINE_AA,
-        )
+    if debug_status:
+        _draw_debug_status(annotated, debug_status, uncalibrated)
 
     return cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB)
+
+
+def _draw_debug_status(image: np.ndarray, text: str, warning: bool) -> None:
+    """Render a compact diagnostics line at the upper-left frame edge."""
+    height, width = image.shape[:2]
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale = 0.42
+    thickness = 1
+    available_width = max(1, width - 16)
+    while text and cv2.getTextSize(text, font, scale, thickness)[0][0] > available_width:
+        text = text[:-4].rstrip() + "..."
+    (text_width, text_height), baseline = cv2.getTextSize(
+        text,
+        font,
+        scale,
+        thickness,
+    )
+    x, y = 8, 8
+    bottom = min(height - 1, y + text_height + baseline + 8)
+    right = min(width - 1, x + text_width + 12)
+    background = (0, 40, 130) if warning else (18, 24, 30)
+    foreground = (255, 255, 255) if warning else (235, 245, 250)
+    cv2.rectangle(image, (x, y), (right, bottom), background, cv2.FILLED)
+    cv2.putText(
+        image,
+        text,
+        (x + 6, min(height - 2, y + text_height + 3)),
+        font,
+        scale,
+        foreground,
+        thickness,
+        cv2.LINE_AA,
+    )
 
 
 def _draw_tracked_hud(
@@ -196,22 +239,23 @@ def _draw_tracked_hud(
     unit = str(measurement.get("unit", detection.get("unit", "mm")))
     length = measurement.get("length")
     measured_width = measurement.get("width")
-    class_name = str(detection.get("class_name", "object"))
-    if length is None or measured_width is None:
-        dim_text = "N/A"
+    class_name = _format_class_name(detection.get("class_name", "object"))
+    uncalibrated = length is None or measured_width is None
+    if uncalibrated:
+        dim_text = "CALIBRATION NEEDED"
     else:
         dim_text = f"{float(length):.1f} x {float(measured_width):.1f} {unit}"
-    height_value = measurement.get("height", detection.get("height"))
-    if height_value is not None:
-        dim_text += f"  H:{float(height_value):.1f}"
     status = str(
         detection.get(
             "status",
             detection.get("tolerance_result", {}).get("overall_status", "N/A"),
         )
     ).upper()
-    track_id = detection.get("track_id", "")
-    label = f"[{track_id}] {class_name}  {dim_text}  {status}"
+    label = (
+        f"{class_name} | {dim_text}"
+        if uncalibrated
+        else f"{class_name} | {dim_text} | {status}"
+    )
 
     font = cv2.FONT_HERSHEY_DUPLEX
     scale = 0.52
@@ -237,13 +281,23 @@ def _draw_tracked_hud(
     cv2.circle(image, center, 6, color, -1, cv2.LINE_AA)
 
     # Pill fill
-    pill_fill = color if status != "FAIL" else (40, 35, 220)
+    pill_fill = (
+        (0, 210, 255)
+        if uncalibrated
+        else color
+        if status != "FAIL"
+        else (40, 35, 220)
+    )
     tl = (pill_x, pill_y)
     br = (pill_x + pill_w, pill_y + pill_h)
     cv2.rectangle(image, tl, br, pill_fill, cv2.FILLED, cv2.LINE_AA)
     cv2.rectangle(image, tl, br, (240, 248, 255), 1, cv2.LINE_AA)
 
-    text_color = (12, 16, 20) if status != "FAIL" else (255, 255, 255)
+    text_color = (
+        (12, 16, 20)
+        if uncalibrated or status != "FAIL"
+        else (255, 255, 255)
+    )
     cv2.putText(
         image,
         label,
@@ -264,11 +318,7 @@ def _draw_scale_indicator(
     height, width = image.shape[:2]
     baseline_y = max(10, height - 16)
     cv2.line(image, (12, baseline_y), (min(width - 12, 112), baseline_y), (0, 220, 255), 2)
-    label = (
-        f"SCALE LOCKED  {pixels_per_mm:.2f} px/mm"
-        if pixels_per_mm is not None
-        else "SCALE LOCKED"
-    )
+    label = "METRIC SCALE ACTIVE"
     cv2.putText(
         image,
         label,

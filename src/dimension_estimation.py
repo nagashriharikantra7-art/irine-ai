@@ -1,41 +1,16 @@
-"""Metric object dimension estimation from image-space measurements."""
+"""Convert 2D pixel-space object dimensions to metric units."""
 
 from typing import TypedDict
 
-import cv2
 import numpy as np
 
 
 class DimensionEstimate(TypedDict):
-    """Estimated dimensions in the requested unit."""
+    """Estimated planar dimensions in the requested unit."""
 
     length: float
     width: float
-    height: float | None
     unit: str
-
-
-def _estimate_height_mm(mask: np.ndarray, depth_map_mm: np.ndarray) -> float | None:
-    """Estimate relief height from valid depth medians inside and around a mask."""
-    if mask.ndim != 2 or mask.size == 0:
-        raise ValueError("mask must be a non-empty single-channel array.")
-    if depth_map_mm.ndim != 2 or depth_map_mm.shape != mask.shape:
-        raise ValueError("depth_map_mm and mask must have the same 2D shape.")
-
-    object_region = mask > 0
-    if not np.any(object_region):
-        return None
-    kernel = np.ones((15, 15), dtype=np.uint8)
-    dilated = cv2.dilate(object_region.astype(np.uint8), kernel) > 0
-    background_region = dilated & ~object_region
-
-    valid_depth = np.isfinite(depth_map_mm) & (depth_map_mm > 0)
-    object_depths = depth_map_mm[object_region & valid_depth]
-    background_depths = depth_map_mm[background_region & valid_depth]
-    if object_depths.size == 0 or background_depths.size == 0:
-        return None
-
-    return float(np.median(background_depths) - np.median(object_depths))
 
 
 def estimate_dimensions(
@@ -43,37 +18,70 @@ def estimate_dimensions(
     width_px: float,
     pixels_per_mm: float,
     unit: str = "mm",
-    mask: np.ndarray | None = None,
-    depth_map_mm: np.ndarray | None = None,
+    calibration_multiplier: float = 1.0,
+    object_height_mm: float = 0.0,
+    camera_distance_mm: float = 400.0,
+    length_mm: float | None = None,
+    width_mm: float | None = None,
+    prefer_rectified_dimensions: bool = False,
 ) -> DimensionEstimate:
-    """Convert pixel dimensions to millimeters or centimeters.
-
-    If both ``mask`` and ``depth_map_mm`` are supplied, height is estimated
-    from the median background depth around the dilated object mask minus the
-    median depth within the object. If usable depth samples are unavailable,
-    height is ``None``.
-    """
+    """Convert pixel or rectified dimensions and compensate for object height."""
     if unit not in {"mm", "cm"}:
         raise ValueError("unit must be either 'mm' or 'cm'.")
     if (
-        not np.isfinite([length_px, width_px, pixels_per_mm]).all()
+        not np.isfinite(
+            [
+                length_px,
+                width_px,
+                pixels_per_mm,
+                calibration_multiplier,
+                object_height_mm,
+                camera_distance_mm,
+            ]
+        ).all()
         or length_px < 0
         or width_px < 0
         or pixels_per_mm <= 0
+        or calibration_multiplier <= 0
+        or object_height_mm < 0
+        or camera_distance_mm <= 0
+        or (length_mm is not None and (not np.isfinite(length_mm) or length_mm < 0))
+        or (width_mm is not None and (not np.isfinite(width_mm) or width_mm < 0))
+        or ((length_mm is None) != (width_mm is None))
     ):
         raise ValueError(
             "Pixel dimensions must be finite and non-negative; "
-            "pixels_per_mm must be positive."
+            "pixels_per_mm, calibration_multiplier, and camera_distance_mm "
+            "must be positive; object_height_mm must be non-negative."
         )
 
-    divisor = pixels_per_mm * (10.0 if unit == "cm" else 1.0)
-    length = float(length_px / divisor)
-    width = float(width_px / divisor)
-
-    height: float | None = None
-    if mask is not None and depth_map_mm is not None:
-        height_mm = _estimate_height_mm(mask, depth_map_mm)
-        if height_mm is not None:
-            height = float(height_mm / (10.0 if unit == "cm" else 1.0))
-
-    return {"length": length, "width": width, "height": height, "unit": unit}
+    unit_divisor = 10.0 if unit == "cm" else 1.0
+    pixel_length_mm = length_px / pixels_per_mm
+    pixel_width_mm = width_px / pixels_per_mm
+    if length_mm is not None and width_mm is not None:
+        length_diff = abs(length_mm - pixel_length_mm) / max(
+            pixel_length_mm,
+            np.finfo(float).eps,
+        )
+        width_diff = abs(width_mm - pixel_width_mm) / max(
+            pixel_width_mm,
+            np.finfo(float).eps,
+        )
+        if prefer_rectified_dimensions or (
+            length_diff <= 0.4 and width_diff <= 0.4
+        ):
+            base_length_mm = float(length_mm)
+            base_width_mm = float(width_mm)
+        else:
+            base_length_mm = pixel_length_mm
+            base_width_mm = pixel_width_mm
+    else:
+        base_length_mm = pixel_length_mm
+        base_width_mm = pixel_width_mm
+    height_compensation = max(0.2, 1.0 - object_height_mm / camera_distance_mm)
+    correction = height_compensation * calibration_multiplier / unit_divisor
+    return {
+        "length": float(base_length_mm * correction),
+        "width": float(base_width_mm * correction),
+        "unit": unit,
+    }

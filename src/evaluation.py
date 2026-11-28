@@ -27,7 +27,7 @@ def compute_measurement_errors(
         raise TypeError("predicted and ground_truth must be mappings.")
     dimensions = [
         key
-        for key in ("length", "width", "height")
+        for key in ("length", "width")
         if key in predicted
         and key in ground_truth
         and predicted[key] is not None

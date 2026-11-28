@@ -28,7 +28,6 @@ def initialize_database() -> None:
                 object_class TEXT NOT NULL,
                 length REAL NOT NULL,
                 width REAL NOT NULL,
-                height REAL,
                 unit TEXT NOT NULL CHECK (unit IN ('mm', 'cm')),
                 status TEXT NOT NULL CHECK (status IN ('PASS', 'FAIL'))
             )
@@ -43,15 +42,14 @@ def save_inspection(record: dict[str, Any]) -> dict[str, Any]:
         cursor = connection.execute(
             """
             INSERT INTO inspections
-                (timestamp, object_class, length, width, height, unit, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (timestamp, object_class, length, width, unit, status)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
             (
                 timestamp,
                 record["object_class"],
                 record["length"],
                 record["width"],
-                record.get("height"),
                 record["unit"],
                 record["status"],
             ),
@@ -67,7 +65,7 @@ def list_inspections(limit: int = 500) -> list[dict[str, Any]]:
     with _connect() as connection:
         rows = connection.execute(
             """
-            SELECT id, timestamp, object_class, length, width, height, unit, status
+            SELECT id, timestamp, object_class, length, width, unit, status
             FROM inspections
             ORDER BY id DESC
             LIMIT ?

@@ -15,12 +15,12 @@ OUTPUTS_DIR = PROJECT_ROOT / "outputs"
 """Directory for generated results and reports."""
 
 CUSTOM_MODEL_PATH = MODELS_DIR / "segmentation" / "best.pt"
-"""Path to project-specific YOLO segmentation weights."""
+"""Optional checkpoint output path used by the offline training script."""
 
-FALLBACK_MODEL_NAME = "yolov8n-seg.pt"
-"""Ultralytics model name used when custom weights are unavailable."""
+FALLBACK_MODEL_NAME = "yolo26n-seg.pt"
+"""Pretrained fallback instance-segmentation model used by the application."""
 
-DEFAULT_CONFIDENCE = 0.25
+DEFAULT_CONFIDENCE = 0.15
 """Minimum confidence threshold for model detections."""
 
 MIN_CONTOUR_AREA = 500

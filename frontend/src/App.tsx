@@ -44,22 +44,39 @@ import type {
 
 const initialSettings: InspectionSettings = {
   unit: "mm",
+  modelChoice: "pretrained",
+  estimateDistance: false,
   calibrationMode: "aruco",
-  modelMode: "universal",
   manualPpm: 5,
+  calibrationMultiplier: 1,
+  objectHeightMm: 0,
+  cameraDistanceMm: 400,
   markerSizeMm: 50,
-  confidence: 0.25,
+  confidence: 0.15,
   nominalLength: 100,
   nominalWidth: 50,
-  nominalHeight: 50,
-  checkHeight: false,
   lengthTolerance: { neg_tol: 2, pos_tol: 2 },
   widthTolerance: { neg_tol: 2, pos_tol: 2 },
-  heightTolerance: { neg_tol: 2, pos_tol: 2 },
 };
 
 function formatValue(value: number | null | undefined, unit: Unit): string {
   return value == null ? "N/A" : `${value.toFixed(2)} ${unit}`;
+}
+
+function formatClassName(value: string | null | undefined): string {
+  const words = (value ?? "object")
+    .trim()
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+  return words.replace(/\b[a-z]/g, (letter) => letter.toUpperCase());
+}
+
+function formatCalibrationSource(value: string): string {
+  if (value.startsWith("aruco")) return "ArUco";
+  if (value === "manual") return "Manual";
+  if (value === "s23_reference") return "Samsung S23 assumed";
+  return "Needed (S23 / ArUco / Manual)";
 }
 
 function downloadCsv(rows: InspectionHistoryRecord[]): void {
@@ -68,7 +85,6 @@ function downloadCsv(rows: InspectionHistoryRecord[]): void {
     "object_class",
     "length",
     "width",
-    "height",
     "unit",
     "status",
   ] as const;
@@ -81,7 +97,7 @@ function downloadCsv(rows: InspectionHistoryRecord[]): void {
   const url = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
   const link = document.createElement("a");
   link.href = url;
-  link.download = "inspectai-history.csv";
+  link.download =   "cubix-ai-history.csv";
   link.click();
   URL.revokeObjectURL(url);
 }
@@ -89,6 +105,7 @@ function downloadCsv(rows: InspectionHistoryRecord[]): void {
 function drawLiveHud(
   canvas: HTMLCanvasElement,
   frame: LiveFrameResponse | null,
+  unit: Unit,
 ): void {
   const context = canvas.getContext("2d");
   if (!context) return;
@@ -100,6 +117,33 @@ function drawLiveHud(
   context.save();
   context.setTransform(scaleX, 0, 0, scaleY, 0, 0);
 
+  const calibrationLabel = formatCalibrationSource(frame.calibration_source);
+  const statusLine =
+    `Model: ${frame.model_filename} | Source: ${frame.detection_source} | ` +
+    `Calib: ${calibrationLabel} | Unit: ${unit}`;
+  let statusFontSize = 10;
+  context.font = `600 ${statusFontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  while (
+    statusFontSize > 6 &&
+    context.measureText(statusLine).width > frame.frame_width - 24
+  ) {
+    statusFontSize -= 0.5;
+    context.font = `600 ${statusFontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  }
+  const statusWidth = Math.min(
+    frame.frame_width - 8,
+    context.measureText(statusLine).width + 12,
+  );
+  context.fillStyle =
+    !frame.calibration_locked
+      ? "rgba(130,35,25,0.92)"
+      : "rgba(7,16,23,0.88)";
+  context.fillRect(4, 4, statusWidth, 20);
+  context.fillStyle = "#f4f7fa";
+  context.textBaseline = "middle";
+  context.font = `600 ${statusFontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+  context.fillText(statusLine, 10, 14, frame.frame_width - 20);
+
   const palette = [
     "#00e6ff", "#ff32dc", "#32ff64", "#ffb400", "#7850ff",
     "#ff3c3c", "#28c8ff", "#c8ff28", "#ff8cc8", "#50ffd8",
@@ -110,13 +154,20 @@ function drawLiveHud(
     const points = object.box_points;
     if (points.length !== 4) continue;
 
-    // Translucent mask tint (simulated via bbox fill since mask pixels aren't sent)
     const [left, top, right, bottom] = object.bbox;
-    context.save();
-    context.globalAlpha = 0.12;
-    context.fillStyle = color;
-    context.fillRect(left, top, right - left, bottom - top);
-    context.restore();
+    if (object.polygon.length >= 3) {
+      context.save();
+      context.globalAlpha = 0.18;
+      context.fillStyle = color;
+      context.beginPath();
+      object.polygon.forEach(([x, y], index) => {
+        if (index === 0) context.moveTo(x, y);
+        else context.lineTo(x, y);
+      });
+      context.closePath();
+      context.fill();
+      context.restore();
+    }
 
     // Rotated bounding box (minAreaRect contour)
     context.strokeStyle = color;
@@ -149,9 +200,15 @@ function drawLiveHud(
     context.fill();
 
     // Label pill
-    const className = object.class_name ?? "object";
-    const dimText = `${object.length.toFixed(1)} x ${object.width.toFixed(1)} ${object.unit}`;
-    const label = `[${object.track_id}] ${className}  ${dimText}  ${object.status}`;
+    const className = formatClassName(object.class_name);
+    const distanceText =
+      object.distance_mm == null
+        ? ""
+        : ` | ~${(object.distance_mm / (object.unit === "cm" ? 10 : 1)).toFixed(1)} ${object.unit} depth`;
+    const label =
+      object.length == null || object.width == null
+        ? `${className} | CALIBRATION NEEDED${distanceText}`
+        : `${className} | ${object.length.toFixed(1)} x ${object.width.toFixed(1)} ${object.unit} | ${object.status.toUpperCase()}${distanceText}`;
     context.font = "700 13px ui-monospace, SFMono-Regular, Menlo, monospace";
     const pillWidth = Math.min(frame.frame_width - 8, context.measureText(label).width + 20);
     const pillHeight = 28;
@@ -178,7 +235,12 @@ function drawLiveHud(
     context.stroke();
 
     // Pill fill
-    const pillFill = object.status === "PASS" ? color : "#e01848";
+    const pillFill =
+      object.status === "PASS"
+        ? color
+        : object.status === "UNCALIBRATED"
+          ? "#facc15"
+          : "#e01848";
     context.fillStyle = pillFill;
     context.beginPath();
     context.roundRect(pillX, pillY, pillWidth, pillHeight, 5);
@@ -190,14 +252,17 @@ function drawLiveHud(
     context.roundRect(pillX, pillY, pillWidth, pillHeight, 5);
     context.stroke();
     // Pill text
-    context.fillStyle = object.status === "PASS" ? "#0a1014" : "#ffffff";
+    context.fillStyle =
+      object.status === "PASS" || object.status === "UNCALIBRATED"
+        ? "#0a1014"
+        : "#ffffff";
     context.textBaseline = "middle";
     context.font = "700 13px ui-monospace, SFMono-Regular, Menlo, monospace";
     context.fillText(label, pillX + 10, pillY + pillHeight / 2);
   }
 
   // Scale locked indicator
-  if (frame.calibration_source.startsWith("aruco")) {
+  if (frame.calibration_locked && frame.ppm != null) {
     context.fillStyle = "rgba(7,16,23,0.82)";
     context.beginPath();
     context.roundRect(10, frame.frame_height - 34, 220, 24, 4);
@@ -206,23 +271,10 @@ function drawLiveHud(
     context.font = "600 11px ui-monospace, monospace";
     context.textBaseline = "middle";
     context.fillText(
-      `🔒 SCALE LOCKED · ${frame.ppm.toFixed(2)} px/mm`,
+      "🔒 METRIC SCALE ACTIVE",
       18,
       frame.frame_height - 22,
     );
-  }
-
-  // FPS overlay (top-right)
-  if (frame.fps != null && frame.fps > 0) {
-    const fpsLabel = `${frame.fps.toFixed(1)} FPS`;
-    context.fillStyle = "rgba(7,16,23,0.72)";
-    context.beginPath();
-    context.roundRect(frame.frame_width - 80, 8, 72, 22, 4);
-    context.fill();
-    context.fillStyle = "#a0f050";
-    context.font = "600 11px ui-monospace, monospace";
-    context.textBaseline = "middle";
-    context.fillText(fpsLabel, frame.frame_width - 74, 19);
   }
 
   context.restore();
@@ -245,6 +297,13 @@ export default function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
   const liveFrameRef = useRef<LiveFrameResponse | null>(null);
+  const inFlightRef = useRef(false);
+  const frameIdRef = useRef(0);
+  const pendingFrameIdRef = useRef<number | null>(null);
+  const lastDetectedFrameRef = useRef<{
+    frame: LiveFrameResponse;
+    timestamp: number;
+  } | null>(null);
 
   const previewUrl = useMemo(
     () => (imageFile ? URL.createObjectURL(imageFile) : null),
@@ -309,6 +368,9 @@ export default function App() {
     if (inputMode !== "webcam" || !stream) {
       setLiveStatus("Live tracking is off");
       liveFrameRef.current = null;
+      lastDetectedFrameRef.current = null;
+      pendingFrameIdRef.current = null;
+      inFlightRef.current = false;
       return;
     }
 
@@ -318,9 +380,13 @@ export default function App() {
     if (!video || !overlayCanvas || !captureCanvas) return;
 
     const query = new URLSearchParams({
+      model_choice: settings.modelChoice,
+      estimate_distance: String(settings.estimateDistance),
       calibration_mode: settings.calibrationMode,
-      model_mode: settings.modelMode,
       manual_ppm: String(settings.manualPpm),
+      calibration_multiplier: String(settings.calibrationMultiplier),
+      object_height_mm: String(settings.objectHeightMm),
+      camera_distance_mm: String(settings.cameraDistanceMm),
       marker_size_mm: String(settings.markerSizeMm),
       unit: settings.unit,
       conf_threshold: String(settings.confidence),
@@ -331,12 +397,7 @@ export default function App() {
       length_pos_tol: String(settings.lengthTolerance.pos_tol),
       width_neg_tol: String(settings.widthTolerance.neg_tol),
       width_pos_tol: String(settings.widthTolerance.pos_tol),
-      height_neg_tol: String(settings.heightTolerance.neg_tol),
-      height_pos_tol: String(settings.heightTolerance.pos_tol),
     });
-    if (settings.checkHeight) {
-      query.set("nominal_height", String(settings.nominalHeight));
-    }
 
     const socketProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const socket = new WebSocket(
@@ -345,27 +406,77 @@ export default function App() {
     socket.binaryType = "arraybuffer";
     let active = true;
     let animationFrame = 0;
-    let sending = false;
     let lastSentAt = 0;
 
     setLiveStatus("Connecting to live tracker…");
     liveFrameRef.current = null;
-    socket.onopen = () => setLiveStatus("Live tracking · awaiting detections");
+    lastDetectedFrameRef.current = null;
+    pendingFrameIdRef.current = null;
+    inFlightRef.current = false;
+    socket.onopen = () => {
+      if (active) setLiveStatus("Live tracking · awaiting detections");
+    };
     socket.onmessage = (event: MessageEvent<string>) => {
-      sending = false;
-      const response = JSON.parse(event.data) as LiveFrameResponse;
+      if (!active) return;
+      let response: LiveFrameResponse;
+      try {
+        response = JSON.parse(event.data) as LiveFrameResponse;
+      } catch {
+        inFlightRef.current = false;
+        pendingFrameIdRef.current = null;
+        setLiveStatus("Tracker returned an invalid frame response");
+        return;
+      }
+      if (
+        response.frame_id == null ||
+        response.frame_id !== pendingFrameIdRef.current
+      ) {
+        return;
+      }
+      pendingFrameIdRef.current = null;
+      inFlightRef.current = false;
       if (response.error) {
         setLiveStatus(`Tracker error: ${response.error}`);
         return;
       }
-      liveFrameRef.current = response;
+      const receivedAt = performance.now();
+      let overlayFrame = response;
+      if (response.objects.length > 0) {
+        lastDetectedFrameRef.current = { frame: response, timestamp: receivedAt };
+      } else {
+        const previous = lastDetectedFrameRef.current;
+        if (
+          previous &&
+          receivedAt - previous.timestamp <= 350 &&
+          previous.frame.frame_width === response.frame_width &&
+          previous.frame.frame_height === response.frame_height
+        ) {
+          overlayFrame = { ...response, objects: previous.frame.objects };
+        } else {
+          lastDetectedFrameRef.current = null;
+        }
+      }
+      liveFrameRef.current = overlayFrame;
+      const distanceStatus = response.distance_error
+        ? ` · Distance unavailable: ${response.distance_error}`
+        : response.depth_model
+          ? ` · ${response.depth_model}`
+          : "";
       setLiveStatus(
-        `${response.objects.length} tracked · ${response.latency_ms.toFixed(0)} ms · ${response.fps?.toFixed(1) ?? "—"} fps`,
+        `${response.objects.length} tracked · ${response.detection_source} · ${response.model_path} · ${response.latency_ms.toFixed(0)} ms${distanceStatus}`,
       );
     };
-    socket.onerror = () => setLiveStatus("Live tracker connection failed");
+    socket.onerror = () => {
+      if (!active) return;
+      inFlightRef.current = false;
+      pendingFrameIdRef.current = null;
+      setLiveStatus("Live tracker connection failed");
+    };
     socket.onclose = () => {
-      if (active) setLiveStatus("Live tracker disconnected");
+      if (!active) return;
+      inFlightRef.current = false;
+      pendingFrameIdRef.current = null;
+      setLiveStatus("Live tracker disconnected");
     };
 
     const drawAndSend = (timestamp: number) => {
@@ -375,12 +486,12 @@ export default function App() {
           overlayCanvas.width = video.videoWidth;
           overlayCanvas.height = video.videoHeight;
         }
-        drawLiveHud(overlayCanvas, liveFrameRef.current);
+        drawLiveHud(overlayCanvas, liveFrameRef.current, settings.unit);
 
         if (
           socket.readyState === WebSocket.OPEN &&
-          !sending &&
-          timestamp - lastSentAt >= 100
+          !inFlightRef.current &&
+          timestamp - lastSentAt >= 33
         ) {
           const targetWidth = Math.min(640, video.videoWidth);
           const targetHeight = Math.round(
@@ -395,20 +506,54 @@ export default function App() {
             targetWidth,
             targetHeight,
           );
-          sending = true;
+          inFlightRef.current = true;
+          const frameId = frameIdRef.current + 1;
+          frameIdRef.current = frameId;
+          pendingFrameIdRef.current = frameId;
           lastSentAt = timestamp;
           captureCanvas.toBlob(
             (blob) => {
-              if (!active || !blob || socket.readyState !== WebSocket.OPEN) {
-                sending = false;
+              if (!active || socket.readyState !== WebSocket.OPEN) {
+                if (pendingFrameIdRef.current === frameId) {
+                  pendingFrameIdRef.current = null;
+                  inFlightRef.current = false;
+                }
+                return;
+              }
+              if (!blob) {
+                pendingFrameIdRef.current = null;
+                inFlightRef.current = false;
+                setLiveStatus("Camera frame capture failed");
                 return;
               }
               void blob.arrayBuffer().then((buffer) => {
                 if (active && socket.readyState === WebSocket.OPEN) {
-                  socket.send(buffer);
-                } else {
-                  sending = false;
+                  const packet = new Uint8Array(buffer.byteLength + 12);
+                  packet.set([0x43, 0x55, 0x42, 0x58], 0);
+                  const dataView = new DataView(packet.buffer);
+                  dataView.setUint32(
+                    4,
+                    Math.floor(frameId / 0x1_0000_0000),
+                    false,
+                  );
+                  dataView.setUint32(8, frameId % 0x1_0000_0000, false);
+                  packet.set(new Uint8Array(buffer), 12);
+                  socket.send(packet);
+                } else if (pendingFrameIdRef.current === frameId) {
+                  pendingFrameIdRef.current = null;
+                  inFlightRef.current = false;
                 }
+              }).catch((cause: unknown) => {
+                if (!active) return;
+                if (pendingFrameIdRef.current === frameId) {
+                  pendingFrameIdRef.current = null;
+                  inFlightRef.current = false;
+                }
+                setLiveStatus(
+                  cause instanceof Error
+                    ? `Unable to prepare camera frame: ${cause.message}`
+                    : "Unable to prepare camera frame",
+                );
               });
             },
             "image/jpeg",
@@ -423,6 +568,9 @@ export default function App() {
     return () => {
       active = false;
       window.cancelAnimationFrame(animationFrame);
+      inFlightRef.current = false;
+      pendingFrameIdRef.current = null;
+      lastDetectedFrameRef.current = null;
       socket.close();
     };
   }, [inputMode, stream, settings]);
@@ -430,8 +578,8 @@ export default function App() {
   const refreshHistory = useCallback(async () => {
     try {
       setHistory(await fetchHistory());
-    } catch {
-      setHistory([]);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Unable to load history.");
     }
   }, []);
 
@@ -450,7 +598,6 @@ export default function App() {
       unit,
       nominalLength: current.nominalLength * factor,
       nominalWidth: current.nominalWidth * factor,
-      nominalHeight: current.nominalHeight * factor,
       lengthTolerance: {
         neg_tol: current.lengthTolerance.neg_tol * factor,
         pos_tol: current.lengthTolerance.pos_tol * factor,
@@ -458,10 +605,6 @@ export default function App() {
       widthTolerance: {
         neg_tol: current.widthTolerance.neg_tol * factor,
         pos_tol: current.widthTolerance.pos_tol * factor,
-      },
-      heightTolerance: {
-        neg_tol: current.heightTolerance.neg_tol * factor,
-        pos_tol: current.heightTolerance.pos_tol * factor,
       },
     }));
   }
@@ -534,7 +677,6 @@ export default function App() {
           object_class: object.class_name,
           length: object.dimensions.length,
           width: object.dimensions.width,
-          height: object.dimensions.height,
           unit: object.dimensions.unit,
           status: object.status,
         })),
@@ -559,7 +701,7 @@ export default function App() {
             </div>
             <div>
               <div className="font-semibold tracking-tight text-white">
-                Inspect<span className="text-accent">AI</span>
+                Cubix<span className="text-accent">-AI</span>
               </div>
               <div className="text-xs text-slate-400">DIMENSIONAL INSPECTION</div>
             </div>
@@ -590,6 +732,24 @@ export default function App() {
             </div>
 
             <div className="space-y-5">
+              <div>
+                <label className="field-label">Segmentation model</label>
+                <select
+                  className="field-input"
+                  value={settings.modelChoice}
+                  onChange={(event) =>
+                    updateSetting(
+                      "modelChoice",
+                      event.target.value as InspectionSettings["modelChoice"],
+                    )
+                  }
+                >
+                  <option value="pretrained">
+                    Pretrained YOLO26n-Seg (COCO labels)
+                  </option>
+                  <option value="custom">Custom best.pt</option>
+                </select>
+              </div>
               <div>
                 <label className="field-label">Measurement unit</label>
                 <div className="grid grid-cols-2 rounded-lg bg-ink p-1">
@@ -642,29 +802,71 @@ export default function App() {
                     onChange={(value) => updateSetting("manualPpm", value)}
                   />
                 )}
-              </div>
-
-              <div>
-                <label className="field-label">Segmentation model</label>
-                <div className="relative">
-                  <select
-                    className="field-input appearance-none pr-9"
-                    value={settings.modelMode}
+                <div className="mt-3">
+                  <div className="mb-2 flex items-center justify-between">
+                    <label className="field-label mb-0">
+                      Calibration multiplier
+                    </label>
+                    <span className="font-mono text-xs text-accent">
+                      {settings.calibrationMultiplier.toFixed(3)}×
+                    </span>
+                  </div>
+                  <input
+                    className="range-control"
+                    type="range"
+                    min="0.5"
+                    max="1.5"
+                    step="0.005"
+                    value={settings.calibrationMultiplier}
                     onChange={(event) =>
                       updateSetting(
-                        "modelMode",
-                        event.target.value as InspectionSettings["modelMode"],
+                        "calibrationMultiplier",
+                        Number(event.target.value),
                       )
                     }
-                  >
-                    <option value="universal">
-                      Universal Any-Object (YOLO + FastSAM)
-                    </option>
-                    <option value="custom">Custom Trained (best.pt)</option>
-                  </select>
-                  <ChevronDown className="pointer-events-none absolute right-3 top-3 text-slate-500" size={15} />
+                  />
+                </div>
+                <div className="mt-3 grid grid-cols-2 gap-3">
+                  <NumberField
+                    label="Object height"
+                    suffix="mm"
+                    value={settings.objectHeightMm}
+                    min={0}
+                    step={1}
+                    onChange={(value) => updateSetting("objectHeightMm", value)}
+                  />
+                  <NumberField
+                    label="Camera distance"
+                    suffix="mm"
+                    value={settings.cameraDistanceMm}
+                    min={1}
+                    step={10}
+                    onChange={(value) =>
+                      updateSetting("cameraDistanceMm", value)
+                    }
+                  />
                 </div>
               </div>
+
+              <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-white/10 bg-white/[0.03] p-3">
+                <input
+                  className="mt-1 accent-lime-400"
+                  type="checkbox"
+                  checked={settings.estimateDistance}
+                  onChange={(event) =>
+                    updateSetting("estimateDistance", event.target.checked)
+                  }
+                />
+                <span>
+                  <span className="field-label mb-1 block">
+                    Estimate object distance
+                  </span>
+                  <span className="text-xs leading-relaxed text-slate-400">
+                    Approximate local depth to the visible surface; first use
+                    downloads the model. Not tolerance-grade.
+                  </span>
+                </span>
+              </label>
 
               <div>
                 <div className="mb-2 flex items-center justify-between">
@@ -723,33 +925,6 @@ export default function App() {
                   value={settings.widthTolerance}
                   onChange={(value) => updateSetting("widthTolerance", value)}
                 />
-                <label className="mt-4 flex cursor-pointer items-center gap-2 text-xs text-slate-300">
-                  <input
-                    type="checkbox"
-                    checked={settings.checkHeight}
-                    onChange={(event) => updateSetting("checkHeight", event.target.checked)}
-                    className="accent-lime-400"
-                  />
-                  Include height tolerance check
-                </label>
-                {settings.checkHeight && (
-                  <>
-                    <div className="mt-3">
-                      <NumberField
-                        label="Height"
-                        value={settings.nominalHeight}
-                        min={0.1}
-                        step={1}
-                        onChange={(value) => updateSetting("nominalHeight", value)}
-                      />
-                    </div>
-                    <ToleranceControl
-                      label="Height tolerance"
-                      value={settings.heightTolerance}
-                      onChange={(value) => updateSetting("heightTolerance", value)}
-                    />
-                  </>
-                )}
               </div>
             </div>
           </section>
@@ -783,7 +958,9 @@ export default function App() {
             </div>
             <div className="flex items-center gap-2 text-xs text-slate-400">
               <Activity size={15} className="text-accent" />
-              YOLO segmentation pipeline
+              <span>
+              {health?.model_source ?? "Segmentation model loading"}
+              </span>
             </div>
           </div>
 
@@ -950,6 +1127,11 @@ export default function App() {
 
             <div className="grid gap-5 p-5 md:grid-cols-2">
               <div className="space-y-3">
+                {result.calibration.ppm == null && (
+                  <div className="rounded-lg border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-xs font-semibold text-amber-200">
+                    For S23 calibration, use a bare Galaxy S23 face-up beside the object. Otherwise, show an ArUco marker or set Manual PPM.
+                  </div>
+                )}
                 {result.objects.map((object, index) => (
                   <div
                     key={index}
@@ -958,7 +1140,7 @@ export default function App() {
                     <div className="mb-3 flex items-center justify-between">
                       <div className="flex items-center gap-2 text-sm font-semibold text-white">
                         <Layers3 size={14} className="text-accent" />
-                        {object.class_name}
+                        {formatClassName(object.class_name)}
                       </div>
                       <span
                         className={`text-xs font-semibold ${object.status === "PASS" ? "text-accent" : "text-rose-400"}`}
@@ -967,7 +1149,7 @@ export default function App() {
                       </span>
                     </div>
                     <div className="grid grid-cols-3 gap-2">
-                      {(["length", "width", "height"] as const).map((dim) => {
+                      {(["length", "width"] as const).map((dim) => {
                         const dimResult = object.tolerance?.dimensions[dim];
                         return (
                           <div
@@ -975,7 +1157,7 @@ export default function App() {
                             className={`rounded-lg p-2 ${dimResult ? (dimResult.status === "PASS" ? "bg-accent/[0.08]" : "bg-rose-400/[0.08]") : "bg-white/[0.03]"}`}
                           >
                             <div className="mb-1 text-[10px] uppercase tracking-wider text-slate-500">
-                              {dim}
+                              {dim === "width" ? "breadth" : dim}
                             </div>
                             <div className="font-mono text-sm font-semibold text-white">
                               {formatValue(
@@ -1003,7 +1185,7 @@ export default function App() {
               {result.annotated_image_base64 && (
                 <div className="relative overflow-hidden rounded-xl border border-white/10">
                   <img
-                    src={`data:image/jpeg;base64,${result.annotated_image_base64}`}
+                    src={`data:image/png;base64,${result.annotated_image_base64}`}
                     alt="Annotated result"
                     className="w-full object-contain"
                   />
@@ -1015,11 +1197,17 @@ export default function App() {
               <div className="flex flex-wrap gap-4 text-xs text-slate-400">
                 <div className="flex items-center gap-1.5">
                   <Cloud size={12} />
-                  Calibration: {result.calibration.source}
+                  Calibration: {formatCalibrationSource(result.calibration.source)}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Activity size={12} />
+                  Weights: {result.model_path} · {result.detection_source}
                 </div>
                 <div className="flex items-center gap-1.5">
                   <Ruler size={12} />
-                  {result.calibration.ppm.toFixed(2)} px/mm
+                  {result.calibration.ppm == null
+                    ? "Metric calibration needed"
+                    : "Metric scale active"}
                 </div>
                 <div className="flex items-center gap-1.5">
                   <Clock3 size={12} />
@@ -1053,7 +1241,7 @@ export default function App() {
               <table className="w-full text-left text-xs">
                 <thead>
                   <tr className="border-b border-white/[0.06] text-slate-500">
-                    {["Time", "Class", "Length", "Width", "Height", "Status"].map(
+                    {["Time", "Class", "Length", "Breadth", "Status"].map(
                       (col) => (
                         <th key={col} className="px-5 py-3 font-medium">
                           {col}
@@ -1072,16 +1260,13 @@ export default function App() {
                         {new Date(record.timestamp).toLocaleString()}
                       </td>
                       <td className="px-5 py-3 text-slate-200">
-                        {record.object_class}
+                        {formatClassName(record.object_class)}
                       </td>
                       <td className="px-5 py-3 font-mono text-slate-300">
                         {formatValue(record.length, record.unit)}
                       </td>
                       <td className="px-5 py-3 font-mono text-slate-300">
                         {formatValue(record.width, record.unit)}
-                      </td>
-                      <td className="px-5 py-3 font-mono text-slate-300">
-                        {formatValue(record.height, record.unit)}
                       </td>
                       <td className="px-5 py-3">
                         <span

@@ -1,9 +1,11 @@
-"""Reusable image-to-measurement application service."""
+"""Reusable 2D image measurement and live-frame processing services."""
+
+from __future__ import annotations
 
 import base64
-import collections
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 import cv2
@@ -12,33 +14,54 @@ import numpy as np
 from config.calibration_config import (
     ARUCO_DICT_NAME,
     DEFAULT_MARKER_SIZE_MM,
+    SAMSUNG_S23_LENGTH_MM,
+    SAMSUNG_S23_WIDTH_MM,
 )
 from config.settings import (
+    CUSTOM_MODEL_PATH,
     DEFAULT_CONFIDENCE,
+    FALLBACK_MODEL_NAME,
     MIN_CONTOUR_AREA,
+    PROJECT_ROOT,
 )
 from dashboard.visualizations import draw_measurement_overlay
-from src.calibration import get_pixels_per_metric
+from src.calibration import compute_reference_homography, get_pixels_per_metric
 from src.contour_extraction import extract_primary_contour
 from src.dimension_estimation import estimate_dimensions
 from src.geometry import fit_oriented_bounding_box
+from src.monocular_depth import (
+    DEPTH_MODEL_LABEL,
+    MetricDepthEstimator,
+    object_distance_mm,
+)
 from src.preprocessing import denoise_image, load_image
-from src.segmentation import segment_objects, track_objects
+from src.segmentation import (
+    get_active_model_path,
+    segment_objects,
+    track_objects,
+)
 from src.tolerance_check import evaluate_tolerance
 
 SAMPLE_PIXELS_PER_MM = 4.0
 SAMPLE_LENGTH_MM = 100.0
 SAMPLE_WIDTH_MM = 50.0
-_LIVE_SCALE_CACHE: dict[tuple[str, float], float] = {}
-_LIVE_SCALE_LOCK = threading.Lock()
-_FPS_TIMES: collections.deque = collections.deque(maxlen=30)
+_LIVE_DIMENSION_CACHE: dict[tuple[int, str], tuple[float, float]] = {}
+_LIVE_GEOMETRY_CACHE: dict[
+    tuple[int, str],
+    tuple[np.ndarray, np.ndarray],
+] = {}
+_LIVE_OUTLIER_CACHE: dict[tuple[int, str], tuple[float, float]] = {}
+_LIVE_CONFIRMED_JUMPS: dict[tuple[int, str], tuple[float, float]] = {}
+_LIVE_DIMENSION_LOCK = threading.Lock()
+_EMA_ALPHA = 0.25
+_OUTLIER_THRESHOLD = 0.25
+_OUTLIER_CONSISTENCY = 0.1
+_LIVE_CACHE_LIMIT = 512
 
 
 def _encode_png(image: np.ndarray, *, image_is_rgb: bool = False) -> str:
     """Encode an image as a base64 PNG string."""
-    bgr_image = (
-        cv2.cvtColor(image, cv2.COLOR_RGB2BGR) if image_is_rgb else image
-    )
+    bgr_image = cv2.cvtColor(image, cv2.COLOR_RGB2BGR) if image_is_rgb else image
     success, encoded = cv2.imencode(".png", bgr_image)
     if not success:
         raise RuntimeError("Unable to encode measurement image as PNG.")
@@ -48,7 +71,7 @@ def _encode_png(image: np.ndarray, *, image_is_rgb: bool = False) -> str:
 def generate_sample_test_image(
     marker_size_mm: float = DEFAULT_MARKER_SIZE_MM,
 ) -> tuple[bytes, np.ndarray]:
-    """Generate an ArUco marker and a rotated 100 by 50 mm rectangle image."""
+    """Generate an ArUco marker beside a rotated 100 by 50 mm rectangle."""
     if marker_size_mm <= 0 or not np.isfinite(marker_size_mm):
         raise ValueError("marker_size_mm must be a finite positive value.")
     if not hasattr(cv2, "aruco"):
@@ -91,11 +114,104 @@ def _encode_source_png(image: np.ndarray) -> bytes:
     return encoded.tobytes()
 
 
-def _json_number(value: object) -> float | None:
-    """Convert NumPy or Python numeric scalars to JSON-safe floats."""
-    if value is None:
-        return None
-    return float(value)
+def _validate_config(
+    *,
+    calibration_mode: str,
+    unit: str,
+    nominal: dict[str, float],
+    calibration_multiplier: float = 1.0,
+    object_height_mm: float = 0.0,
+    camera_distance_mm: float = 400.0,
+    model_choice: str = "pretrained",
+) -> None:
+    """Validate shared settings for both image and live-frame measurement."""
+    if calibration_mode not in {"aruco", "manual"}:
+        raise ValueError("calibration_mode must be either 'aruco' or 'manual'.")
+    if model_choice not in {"pretrained", "custom"}:
+        raise ValueError("model_choice must be either 'pretrained' or 'custom'.")
+    if unit not in {"mm", "cm"}:
+        raise ValueError("unit must be either 'mm' or 'cm'.")
+    if (
+        not np.isfinite([calibration_multiplier, object_height_mm, camera_distance_mm]).all()
+        or calibration_multiplier <= 0
+        or object_height_mm < 0
+        or camera_distance_mm <= 0
+    ):
+        raise ValueError(
+            "calibration_multiplier and camera_distance_mm must be positive; "
+            "object_height_mm must be non-negative."
+        )
+    if not nominal or set(nominal) - {"length", "width"}:
+        raise ValueError("nominal must provide one or both of length and width.")
+
+
+def _tolerance_result(
+    measurement: dict[str, float | str],
+    nominal: dict[str, float],
+    tolerances: dict[str, Any],
+) -> dict[str, Any]:
+    """Evaluate only the dimensions configured for the inspection."""
+    values = {
+        dimension: float(measurement[dimension])
+        for dimension in nominal
+    }
+    return evaluate_tolerance(values, nominal, tolerances)
+
+
+def _debug_status_line(
+    model_filename: str,
+    detection_source: str,
+    calibration_source: str,
+    unit: str,
+) -> str:
+    """Build the compact on-frame diagnostics line."""
+    if calibration_source.startswith("aruco"):
+        calibration_label = "ArUco"
+    elif calibration_source == "manual":
+        calibration_label = "Manual"
+    elif calibration_source == "s23_reference":
+        calibration_label = "Samsung S23 assumed"
+    else:
+        calibration_label = "Needed (S23 / ArUco / Manual)"
+    return (
+        f"Model: {model_filename} | Source: {detection_source} | "
+        f"Calib: {calibration_label} | Unit: {unit}"
+    )
+
+
+def _is_samsung_s23_reference(detection: dict[str, Any]) -> bool:
+    """Recognize the user-supplied Galaxy S23 through its COCO phone label."""
+    class_name = str(detection.get("class_name", "")).strip().lower()
+    return class_name in {"cell phone", "mobile phone", "smartphone"}
+
+
+def _s23_reference_calibration(
+    detections: list[dict[str, Any]],
+) -> tuple[np.ndarray | None, float | None]:
+    """Build a planar scale from a visible, face-up Galaxy S23 detection."""
+    expected_aspect = SAMSUNG_S23_LENGTH_MM / SAMSUNG_S23_WIDTH_MM
+    for entry in detections:
+        detection = entry["detection"]
+        geometry = entry["pixel_geometry"]
+        if not _is_samsung_s23_reference(detection):
+            continue
+        length_px = float(geometry["length_px"])
+        width_px = float(geometry["width_px"])
+        if width_px <= 0:
+            continue
+        if abs(length_px / width_px / expected_aspect - 1.0) > 0.3:
+            continue
+        homography = compute_reference_homography(
+            geometry["box_points"],
+            SAMSUNG_S23_LENGTH_MM,
+            SAMSUNG_S23_WIDTH_MM,
+        )
+        pixels_per_mm = (
+            length_px / SAMSUNG_S23_LENGTH_MM
+            + width_px / SAMSUNG_S23_WIDTH_MM
+        ) / 2.0
+        return homography, float(pixels_per_mm)
+    return None, None
 
 
 def _run_measurement_pipeline(
@@ -108,30 +224,34 @@ def _run_measurement_pipeline(
     denoise_method: str,
     nominal: dict[str, float],
     tolerances: dict[str, Any],
+    calibration_multiplier: float,
+    object_height_mm: float,
+    camera_distance_mm: float,
     *,
-    model_mode: str = "universal",
     sample_mask: np.ndarray | None = None,
+    model_choice: str = "pretrained",
 ) -> dict[str, Any]:
-    """Run image preprocessing, calibration, segmentation, and inspection.
-
-    Nominal values and tolerances must use the same unit as ``unit``. The
-    returned dictionary contains only JSON-serializable values, including
-    base64 PNGs for the original and annotated views.
-    """
-    if unit not in {"mm", "cm"}:
-        raise ValueError("unit must be either 'mm' or 'cm'.")
-    if not nominal:
-        raise ValueError("At least one nominal dimension is required.")
+    """Run preprocessing, 2D calibration, segmentation, and tolerance checks."""
+    _validate_config(
+        calibration_mode=calibration_mode,
+        unit=unit,
+        nominal=nominal,
+        calibration_multiplier=calibration_multiplier,
+        object_height_mm=object_height_mm,
+        camera_distance_mm=camera_distance_mm,
+        model_choice=model_choice,
+    )
     if not image_bytes:
         raise ValueError("image_bytes must not be empty.")
 
     started_at = time.perf_counter()
     original_image = load_image(image_bytes)
-    if denoise_method == "none":
-        image = original_image
-    else:
-        image = denoise_image(original_image, method=denoise_method)
-    calibration_info = get_pixels_per_metric(
+    image = (
+        original_image
+        if denoise_method == "none"
+        else denoise_image(original_image, method=denoise_method)
+    )
+    calibration = get_pixels_per_metric(
         image,
         mode=calibration_mode,
         manual_ppm=(
@@ -141,19 +261,20 @@ def _run_measurement_pipeline(
         ),
         marker_size_mm=marker_size_mm,
     )
-    marker_corners = calibration_info["marker_corners"]
+    marker_corners = calibration["marker_corners"]
     if sample_mask is None:
         detections = segment_objects(
             image,
             conf_threshold=conf_threshold,
             exclude_polygon=marker_corners,
-            model_mode=model_mode,
+            model_choice=model_choice,
         )
     else:
         if sample_mask.shape != image.shape[:2]:
             raise ValueError("sample_mask must match the input image dimensions.")
         detections = [
             {
+                "detection_source": "synthetic",
                 "class_id": 0,
                 "class_name": "Synthetic test object",
                 "confidence": 1.0,
@@ -162,7 +283,7 @@ def _run_measurement_pipeline(
             }
         ]
 
-    objects: list[dict[str, Any]] = []
+    prepared_detections: list[dict[str, Any]] = []
     for detection in detections:
         contour = extract_primary_contour(
             detection["mask"],
@@ -170,69 +291,129 @@ def _run_measurement_pipeline(
         )
         if contour is None:
             continue
-        geometry = fit_oriented_bounding_box(contour)
+        prepared_detections.append(
+            {
+                "detection": detection,
+                "contour": contour,
+                "pixel_geometry": fit_oriented_bounding_box(contour),
+            }
+        )
+
+    measurement_ppm = calibration["ppm"]
+    measurement_homography = calibration.get("homography")
+    measurement_source = str(calibration["source"])
+    if measurement_ppm is None and measurement_homography is None:
+        s23_homography, s23_ppm = _s23_reference_calibration(
+            prepared_detections
+        )
+        if s23_homography is not None and s23_ppm is not None:
+            measurement_ppm = s23_ppm
+            measurement_homography = s23_homography
+            measurement_source = "s23_reference"
+
+    objects: list[dict[str, Any]] = []
+    overlay_objects: list[dict[str, Any]] = []
+    raw_pixel_dimensions: dict[str, float] | None = None
+    for entry in prepared_detections:
+        detection = entry["detection"]
+        contour = entry["contour"]
+        geometry = (
+            fit_oriented_bounding_box(contour, homography=measurement_homography)
+            if measurement_homography is not None
+            else entry["pixel_geometry"]
+        )
+        if raw_pixel_dimensions is None:
+            raw_pixel_dimensions = {
+                "length_px": float(geometry["length_px"]),
+                "width_px": float(geometry["width_px"]),
+            }
+        if measurement_ppm is None:
+            overlay_objects.append(
+                {
+                    **detection,
+                    "contour": contour,
+                    "pixel_dimensions": {
+                        "length_px": float(geometry["length_px"]),
+                        "width_px": float(geometry["width_px"]),
+                    },
+                    "status": "UNCALIBRATED",
+                }
+            )
+            continue
         measurement = estimate_dimensions(
             geometry["length_px"],
             geometry["width_px"],
-            calibration_info["ppm"],
+            float(measurement_ppm),
             unit=unit,
+            calibration_multiplier=calibration_multiplier,
+            object_height_mm=object_height_mm,
+            camera_distance_mm=camera_distance_mm,
+            length_mm=geometry.get("length_mm"),
+            width_mm=geometry.get("width_mm"),
+            prefer_rectified_dimensions=measurement_source == "s23_reference",
         )
-        dimensions_to_check = {
-            dimension: measurement[dimension]
-            for dimension in nominal
-            if dimension in {"length", "width", "height"}
-            and measurement.get(dimension) is not None
+        tolerance = _tolerance_result(measurement, nominal, tolerances)
+        item: dict[str, Any] = {
+            "class_id": int(detection["class_id"]),
+            "class_name": str(detection["class_name"]),
+            "confidence": float(detection["confidence"]),
+            "detection_source": str(detection["detection_source"]),
+            "pixel_dimensions": {
+                "length_px": float(geometry["length_px"]),
+                "width_px": float(geometry["width_px"]),
+            },
+            "dimensions": {
+                "length": measurement["length"],
+                "width": measurement["width"],
+                "unit": unit,
+            },
+            "center": [float(value) for value in geometry["center"]],
+            "box_points": [
+                [float(value) for value in point] for point in geometry["box_points"]
+            ],
+            "polygon": np.asarray(detection["polygon"], dtype=float)
+            .reshape(-1, 2)
+            .tolist(),
+            "tolerance": tolerance,
+            "status": tolerance["overall_status"],
         }
-        tolerance_result = evaluate_tolerance(
-            dimensions_to_check,
-            nominal,
-            tolerances,
-        )
-        if "height" in nominal and measurement["height"] is None:
-            tolerance_result = {
-                **tolerance_result,
-                "overall_status": "FAIL",
-                "unmeasured_dimensions": ["height"],
-            }
-
-        polygon = np.asarray(detection["polygon"])
-        objects.append(
-            {
-                "class_id": int(detection["class_id"]),
-                "class_name": str(detection["class_name"]),
-                "confidence": float(detection["confidence"]),
-                "pixel_dimensions": {
-                    "length_px": float(geometry["length_px"]),
-                    "width_px": float(geometry["width_px"]),
-                },
-                "dimensions": {
-                    "length": float(measurement["length"]),
-                    "width": float(measurement["width"]),
-                    "height": _json_number(measurement["height"]),
-                    "unit": unit,
-                },
-                "center": [float(value) for value in geometry["center"]],
-                "box_points": [
-                    [float(value) for value in point]
-                    for point in geometry["box_points"]
-                ],
-                "polygon": polygon.astype(float).reshape(-1, 2).tolist(),
-                "tolerance": tolerance_result,
-                "status": tolerance_result["overall_status"],
-            }
-        )
-
-    annotated_rgb = draw_measurement_overlay(
-        image,
-        [
+        if "track_id" in detection:
+            item["track_id"] = int(detection["track_id"])
+        objects.append(item)
+        overlay_objects.append(
             {
                 **item,
-                "measurement": item["dimensions"],
-                "tolerance_result": item["tolerance"],
+                "mask": detection["mask"],
+                "contour": contour,
+                "measurement": measurement,
+                "tolerance_result": tolerance,
             }
-            for item in objects
-        ],
+        )
+
+    model_path = (
+        str(detections[0].get("model_path"))
+        if detections and detections[0].get("model_path")
+        else (
+            str(CUSTOM_MODEL_PATH.relative_to(PROJECT_ROOT))
+            if model_choice == "custom"
+            else FALLBACK_MODEL_NAME
+        )
+    )
+    model_filename = Path(model_path).name
+    detection_source = _aggregate_detection_source(detections)
+    annotated_rgb = draw_measurement_overlay(
+        image,
+        overlay_objects,
         marker_corners=marker_corners,
+        calibration_locked=measurement_ppm is not None,
+        pixels_per_mm=None,
+        debug_status=_debug_status_line(
+            model_filename,
+            detection_source,
+            measurement_source,
+            unit,
+        ),
+        uncalibrated=measurement_ppm is None,
     )
     latency_ms = (time.perf_counter() - started_at) * 1000.0
     overall_status = (
@@ -242,13 +423,26 @@ def _run_measurement_pipeline(
     )
     return {
         "objects": objects,
+        "model_filename": model_filename,
+        "model_path": model_path,
+        "detection_source": detection_source,
         "overall_status": overall_status,
+        "raw_pixel_dimensions": raw_pixel_dimensions,
         "calibration": {
-            "ppm": float(calibration_info["ppm"]),
-            "source": str(calibration_info["source"]),
+            "ppm": (
+                float(measurement_ppm)
+                if measurement_ppm is not None
+                else None
+            ),
+            "source": measurement_source,
             "marker_corners": (
                 np.asarray(marker_corners, dtype=float).reshape(-1, 2).tolist()
                 if marker_corners is not None
+                else None
+            ),
+            "homography": (
+                np.asarray(measurement_homography, dtype=float).tolist()
+                if measurement_homography is not None
                 else None
             ),
         },
@@ -268,9 +462,12 @@ def run_measurement_pipeline(
     denoise_method: str,
     nominal: dict[str, float],
     tolerances: dict[str, Any],
-    model_mode: str = "universal",
+    calibration_multiplier: float = 1.0,
+    object_height_mm: float = 0.0,
+    camera_distance_mm: float = 400.0,
+    model_choice: str = "pretrained",
 ) -> dict[str, Any]:
-    """Run the reusable measurement service for an uploaded image."""
+    """Run the reusable 2D measurement service for an uploaded image."""
     return _run_measurement_pipeline(
         image_bytes,
         calibration_mode,
@@ -281,13 +478,163 @@ def run_measurement_pipeline(
         denoise_method,
         nominal,
         tolerances,
-        model_mode=model_mode,
+        calibration_multiplier,
+        object_height_mm,
+        camera_distance_mm,
+        model_choice=model_choice,
     )
+
+
+def _smooth_dimensions(
+    track_id: int,
+    unit: str,
+    length: float,
+    width: float,
+) -> tuple[float, float]:
+    """Smooth measurements and reject unconfirmed single-frame size spikes."""
+    key = (track_id, unit)
+    with _LIVE_DIMENSION_LOCK:
+        previous = _LIVE_DIMENSION_CACHE.get(key)
+        if previous is None:
+            current = (length, width)
+            _LIVE_OUTLIER_CACHE.pop(key, None)
+            _LIVE_CONFIRMED_JUMPS.pop(key, None)
+        else:
+            candidate = (length, width)
+            confirmed_jump = _LIVE_CONFIRMED_JUMPS.get(key)
+            if confirmed_jump is not None and _dimensions_are_consistent(
+                candidate,
+                confirmed_jump,
+                _OUTLIER_CONSISTENCY,
+            ):
+                _LIVE_OUTLIER_CACHE.pop(key, None)
+            else:
+                _LIVE_CONFIRMED_JUMPS.pop(key, None)
+                is_outlier = any(
+                    abs(value - baseline)
+                    > _OUTLIER_THRESHOLD * max(abs(baseline), np.finfo(float).eps)
+                    for value, baseline in zip(candidate, previous, strict=True)
+                )
+                if is_outlier:
+                    pending = _LIVE_OUTLIER_CACHE.get(key)
+                    if pending is None or not _dimensions_are_consistent(
+                        candidate,
+                        pending,
+                        _OUTLIER_CONSISTENCY,
+                    ):
+                        _LIVE_OUTLIER_CACHE[key] = candidate
+                        while len(_LIVE_OUTLIER_CACHE) > _LIVE_CACHE_LIMIT:
+                            _LIVE_OUTLIER_CACHE.pop(
+                                next(iter(_LIVE_OUTLIER_CACHE))
+                            )
+                        return previous
+                    _LIVE_OUTLIER_CACHE.pop(key, None)
+                    _LIVE_CONFIRMED_JUMPS[key] = candidate
+                else:
+                    _LIVE_OUTLIER_CACHE.pop(key, None)
+            current = (
+                _EMA_ALPHA * length + (1.0 - _EMA_ALPHA) * previous[0],
+                _EMA_ALPHA * width + (1.0 - _EMA_ALPHA) * previous[1],
+            )
+        _LIVE_DIMENSION_CACHE.pop(key, None)
+        _LIVE_DIMENSION_CACHE[key] = current
+        for cache in (
+            _LIVE_DIMENSION_CACHE,
+            _LIVE_OUTLIER_CACHE,
+            _LIVE_CONFIRMED_JUMPS,
+        ):
+            while len(cache) > _LIVE_CACHE_LIMIT:
+                cache.pop(next(iter(cache)))
+    return current
+
+
+def _dimensions_are_consistent(
+    first: tuple[float, float],
+    second: tuple[float, float],
+    tolerance: float,
+) -> bool:
+    """Return whether consecutive dimension pairs agree within a relative bound."""
+    return all(
+        abs(value - reference)
+        <= tolerance * max(abs(reference), np.finfo(float).eps)
+        for value, reference in zip(first, second, strict=True)
+    )
+
+
+def _align_box_points(points: np.ndarray, reference: np.ndarray) -> np.ndarray:
+    """Choose the cyclic corner order that best matches the previous frame."""
+    candidates = [
+        np.roll(points, shift, axis=0)
+        for shift in range(len(points))
+    ]
+    reversed_points = points[::-1]
+    candidates.extend(
+        np.roll(reversed_points, shift, axis=0)
+        for shift in range(len(points))
+    )
+    return min(
+        candidates,
+        key=lambda candidate: float(np.sum((candidate - reference) ** 2)),
+    )
+
+
+def _smooth_live_geometry(
+    track_id: int,
+    unit: str,
+    bbox: list[float],
+    box_points: list[list[float]],
+) -> tuple[list[float], list[list[float]], list[float]]:
+    """Apply per-track EMA to the box, then keep it enclosing the smoothed corners."""
+    key = (track_id, unit)
+    current_bbox = np.asarray(bbox, dtype=np.float32)
+    current_points = np.asarray(box_points, dtype=np.float32)
+    with _LIVE_DIMENSION_LOCK:
+        previous = _LIVE_GEOMETRY_CACHE.get(key)
+        if previous is None:
+            smoothed_bbox = current_bbox
+            smoothed_points = current_points
+        else:
+            previous_bbox, previous_points = previous
+            aligned_points = _align_box_points(current_points, previous_points)
+            smoothed_bbox = (
+                _EMA_ALPHA * current_bbox + (1.0 - _EMA_ALPHA) * previous_bbox
+            )
+            smoothed_points = (
+                _EMA_ALPHA * aligned_points
+                + (1.0 - _EMA_ALPHA) * previous_points
+            )
+        smoothed_bbox = smoothed_bbox.copy()
+        smoothed_bbox[0] = min(smoothed_bbox[0], float(smoothed_points[:, 0].min()))
+        smoothed_bbox[1] = min(smoothed_bbox[1], float(smoothed_points[:, 1].min()))
+        smoothed_bbox[2] = max(smoothed_bbox[2], float(smoothed_points[:, 0].max()))
+        smoothed_bbox[3] = max(smoothed_bbox[3], float(smoothed_points[:, 1].max()))
+        _LIVE_GEOMETRY_CACHE[key] = (
+            smoothed_bbox.copy(),
+            smoothed_points.copy(),
+        )
+        while len(_LIVE_GEOMETRY_CACHE) > _LIVE_CACHE_LIMIT:
+            _LIVE_GEOMETRY_CACHE.pop(next(iter(_LIVE_GEOMETRY_CACHE)))
+    center = smoothed_points.mean(axis=0)
+    return (
+        smoothed_bbox.astype(float).tolist(),
+        smoothed_points.astype(float).tolist(),
+        center.astype(float).tolist(),
+    )
+
+
+def _aggregate_detection_source(detections: list[dict[str, Any]]) -> str:
+    """Summarize which detector produced the objects in this frame."""
+    sources = {str(item.get("detection_source", "unknown")) for item in detections}
+    if not sources:
+        return "none"
+    return next(iter(sources)) if len(sources) == 1 else "mixed"
 
 
 def run_live_frame(
     frame: np.ndarray,
     *,
+    estimate_distance: bool = False,
+    depth_estimator: MetricDepthEstimator | None = None,
     calibration_mode: str = "aruco",
     manual_ppm: float = 5.0,
     marker_size_mm: float = DEFAULT_MARKER_SIZE_MM,
@@ -296,24 +643,30 @@ def run_live_frame(
     denoise_method: str = "none",
     nominal: dict[str, float] | None = None,
     tolerances: dict[str, Any] | None = None,
-    model_mode: str = "universal",
+    calibration_multiplier: float = 1.0,
+    object_height_mm: float = 0.0,
+    camera_distance_mm: float = 400.0,
+    model_choice: str = "pretrained",
 ) -> dict[str, Any]:
-    """Track and measure a single webcam frame without encoding full images.
-
-    An ArUco-derived scale is retained per calibration mode and marker size,
-    then reused while the marker is temporarily outside the frame.
-    """
+    """Track and measure a webcam frame without encoding full-frame images."""
     if frame.ndim != 3 or frame.shape[2] != 3 or frame.size == 0:
         raise ValueError("frame must be a non-empty three-channel BGR image.")
-    if unit not in {"mm", "cm"}:
-        raise ValueError("unit must be either 'mm' or 'cm'.")
-    if calibration_mode not in {"aruco", "manual"}:
-        raise ValueError("calibration_mode must be either 'aruco' or 'manual'.")
-    if model_mode not in {"universal", "custom"}:
-        raise ValueError("model_mode must be either 'universal' or 'custom'.")
+    nominal_dimensions = nominal or {"length": 100.0, "width": 50.0}
+    tolerance_values = tolerances or {
+        "length": {"neg_tol": 2.0, "pos_tol": 2.0},
+        "width": {"neg_tol": 2.0, "pos_tol": 2.0},
+    }
+    _validate_config(
+        calibration_mode=calibration_mode,
+        unit=unit,
+        nominal=nominal_dimensions,
+        calibration_multiplier=calibration_multiplier,
+        object_height_mm=object_height_mm,
+        camera_distance_mm=camera_distance_mm,
+        model_choice=model_choice,
+    )
 
     started_at = time.perf_counter()
-    _FPS_TIMES.append(started_at)
     processed = (
         frame.copy()
         if denoise_method == "none"
@@ -325,31 +678,23 @@ def run_live_frame(
         manual_ppm=manual_ppm,
         marker_size_mm=marker_size_mm,
     )
-    cache_key = (calibration_mode, float(marker_size_mm))
-    calibration_source = str(calibration["source"])
-    if calibration_mode == "aruco":
-        if calibration_source == "aruco":
-            with _LIVE_SCALE_LOCK:
-                _LIVE_SCALE_CACHE[cache_key] = float(calibration["ppm"])
-        else:
-            with _LIVE_SCALE_LOCK:
-                cached_ppm = _LIVE_SCALE_CACHE.get(cache_key)
-            if cached_ppm is not None:
-                calibration["ppm"] = cached_ppm
-                calibration_source = "aruco_locked"
-            else:
-                calibration_source = "manual_fallback"
-
     marker_corners = calibration["marker_corners"]
     detections = track_objects(
         processed,
         conf_threshold=conf_threshold,
         exclude_polygon=marker_corners,
-        model_mode=model_mode,
+        model_choice=model_choice,
     )
-    nominal_dimensions = nominal or {}
-    tolerance_values = tolerances or {}
-    objects: list[dict[str, Any]] = []
+    depth_map = None
+    distance_error: str | None = None
+    if estimate_distance and detections:
+        estimator = depth_estimator or MetricDepthEstimator()
+        try:
+            depth_map = estimator.get_depth_map(processed)
+        except RuntimeError as error:
+            distance_error = str(error)
+
+    prepared_detections: list[dict[str, Any]] = []
     for detection in detections:
         contour = extract_primary_contour(
             detection["mask"],
@@ -357,70 +702,143 @@ def run_live_frame(
         )
         if contour is None:
             continue
-        geometry = fit_oriented_bounding_box(contour)
+        prepared_detections.append(
+            {
+                "detection": detection,
+                "contour": contour,
+                "pixel_geometry": fit_oriented_bounding_box(contour),
+            }
+        )
+
+    measurement_ppm = calibration["ppm"]
+    measurement_homography = calibration.get("homography")
+    measurement_source = str(calibration["source"])
+    if measurement_ppm is None and measurement_homography is None:
+        s23_homography, s23_ppm = _s23_reference_calibration(
+            prepared_detections
+        )
+        if s23_homography is not None and s23_ppm is not None:
+            measurement_ppm = s23_ppm
+            measurement_homography = s23_homography
+            measurement_source = "s23_reference"
+
+    objects: list[dict[str, Any]] = []
+    raw_pixel_dimensions: dict[str, float] | None = None
+    for entry in prepared_detections:
+        detection = entry["detection"]
+        contour = entry["contour"]
+        geometry = (
+            fit_oriented_bounding_box(contour, homography=measurement_homography)
+            if measurement_homography is not None
+            else entry["pixel_geometry"]
+        )
+        if raw_pixel_dimensions is None:
+            raw_pixel_dimensions = {
+                "length_px": float(geometry["length_px"]),
+                "width_px": float(geometry["width_px"]),
+            }
+        track_id = int(detection["track_id"])
+        pixel_dimensions = {
+            "length_px": float(geometry["length_px"]),
+            "width_px": float(geometry["width_px"]),
+        }
+        box_points = [
+            [float(value) for value in point] for point in geometry["box_points"]
+        ]
+        points = np.asarray(box_points, dtype=np.float32)
+        bbox = [
+            float(np.min(points[:, 0])),
+            float(np.min(points[:, 1])),
+            float(np.max(points[:, 0])),
+            float(np.max(points[:, 1])),
+        ]
+        bbox, box_points, center = _smooth_live_geometry(
+            track_id,
+            unit,
+            bbox,
+            box_points,
+        )
+        base_object: dict[str, Any] = {
+            "track_id": track_id,
+            "class_id": int(detection["class_id"]),
+            "class_name": str(detection.get("class_name") or "").strip() or "object",
+            "confidence": float(detection["confidence"]),
+            "detection_source": str(detection["detection_source"]),
+            "box_points": box_points,
+            "polygon": np.asarray(detection["polygon"], dtype=float)
+            .reshape(-1, 2)
+            .tolist(),
+            "bbox": bbox,
+            "center": center,
+            "pixel_dimensions": pixel_dimensions,
+            "distance_mm": (
+                object_distance_mm(depth_map, detection["mask"])
+                if depth_map is not None
+                else None
+            ),
+        }
+        if measurement_ppm is None:
+            objects.append(
+                {
+                    **base_object,
+                    "length": None,
+                    "width": None,
+                    "unit": unit,
+                    "status": "UNCALIBRATED",
+                    "ppm": None,
+                }
+            )
+            continue
         measurement = estimate_dimensions(
             geometry["length_px"],
             geometry["width_px"],
-            float(calibration["ppm"]),
+            float(measurement_ppm),
             unit=unit,
+            calibration_multiplier=calibration_multiplier,
+            object_height_mm=object_height_mm,
+            camera_distance_mm=camera_distance_mm,
+            length_mm=geometry.get("length_mm"),
+            width_mm=geometry.get("width_mm"),
+            prefer_rectified_dimensions=measurement_source == "s23_reference",
         )
-        checked_dimensions = {
-            dimension: float(measurement[dimension])
-            for dimension in nominal_dimensions
-            if dimension in {"length", "width", "height"}
-            and measurement.get(dimension) is not None
-        }
-        tolerance_result = evaluate_tolerance(
-            checked_dimensions,
-            nominal_dimensions,
-            tolerance_values,
+        length, width = _smooth_dimensions(
+            track_id,
+            unit,
+            measurement["length"],
+            measurement["width"],
         )
-        if "height" in nominal_dimensions and measurement["height"] is None:
-            tolerance_result = {
-                **tolerance_result,
-                "overall_status": "FAIL",
-                "unmeasured_dimensions": ["height"],
-            }
-
-        bbox = detection.get("bbox")
-        if bbox is None:
-            points = np.asarray(geometry["box_points"], dtype=np.float32)
-            bbox = (
-                float(np.min(points[:, 0])),
-                float(np.min(points[:, 1])),
-                float(np.max(points[:, 0])),
-                float(np.max(points[:, 1])),
-            )
+        measurement["length"] = length
+        measurement["width"] = width
+        tolerance = _tolerance_result(measurement, nominal_dimensions, tolerance_values)
         objects.append(
             {
-                "track_id": int(detection["track_id"]),
-                "class_id": int(detection["class_id"]),
-                "class_name": str(detection["class_name"]),
-                "confidence": float(detection["confidence"]),
-                "box_points": [
-                    [float(value) for value in point]
-                    for point in geometry["box_points"]
-                ],
-                "bbox": [float(value) for value in bbox],
-                "center": [float(value) for value in geometry["center"]],
-                "length": float(measurement["length"]),
-                "width": float(measurement["width"]),
-                "height": _json_number(measurement["height"]),
+                **base_object,
+                "length": length,
+                "width": width,
                 "unit": unit,
-                "status": str(tolerance_result["overall_status"]),
-                "ppm": float(calibration["ppm"]),
-            }
+                "status": tolerance["overall_status"],
+                "ppm": float(measurement_ppm),
+            },
         )
 
-    latency_ms = (time.perf_counter() - started_at) * 1000.0
-    fps = 0.0
-    if len(_FPS_TIMES) >= 2:
-        elapsed = _FPS_TIMES[-1] - _FPS_TIMES[0]
-        fps = (len(_FPS_TIMES) - 1) / elapsed if elapsed > 0 else 0.0
+    model_path = (
+        str(detections[0].get("model_path"))
+        if detections and detections[0].get("model_path")
+        else get_active_model_path()
+    )
     return {
         "objects": objects,
-        "ppm": float(calibration["ppm"]),
-        "calibration_source": calibration_source,
+        "model_filename": Path(model_path).name,
+        "model_path": model_path,
+        "detection_source": _aggregate_detection_source(detections),
+        "depth_model": DEPTH_MODEL_LABEL if depth_map is not None else None,
+        "distance_error": distance_error,
+        "ppm": (
+            float(measurement_ppm)
+            if measurement_ppm is not None
+            else None
+        ),
+        "calibration_source": measurement_source,
         "frame_width": int(processed.shape[1]),
         "frame_height": int(processed.shape[0]),
         "marker_corners": (
@@ -428,8 +846,14 @@ def run_live_frame(
             if marker_corners is not None
             else None
         ),
-        "latency_ms": latency_ms,
-        "fps": round(fps, 1),
+        "homography": (
+            np.asarray(measurement_homography, dtype=float).tolist()
+            if measurement_homography is not None
+            else None
+        ),
+        "raw_pixel_dimensions": raw_pixel_dimensions,
+        "calibration_locked": measurement_ppm is not None,
+        "latency_ms": (time.perf_counter() - started_at) * 1000.0,
     }
 
 
@@ -443,7 +867,10 @@ def run_sample_measurement_pipeline(
     denoise_method: str = "bilateral",
     nominal: dict[str, float] | None = None,
     tolerances: dict[str, Any] | None = None,
-    model_mode: str = "universal",
+    calibration_multiplier: float = 1.0,
+    object_height_mm: float = 0.0,
+    camera_distance_mm: float = 400.0,
+    model_choice: str = "pretrained",
 ) -> dict[str, Any]:
     """Generate and process the deterministic marker-and-object demo."""
     image_bytes, sample_mask = generate_sample_test_image(marker_size_mm)
@@ -466,6 +893,9 @@ def run_sample_measurement_pipeline(
             "length": {"neg_tol": 2.0 / divisor, "pos_tol": 2.0 / divisor},
             "width": {"neg_tol": 2.0 / divisor, "pos_tol": 2.0 / divisor},
         },
-        model_mode=model_mode,
+        calibration_multiplier=calibration_multiplier,
+        object_height_mm=object_height_mm,
+        camera_distance_mm=camera_distance_mm,
         sample_mask=sample_mask,
+        model_choice=model_choice,
     )

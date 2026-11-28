@@ -30,12 +30,21 @@ def test_values_outside_tolerance_fail(measured_value: float) -> None:
     assert result["overall_status"] == "FAIL"
 
 
-def test_tolerance_accepts_estimator_metadata_and_missing_height() -> None:
+def test_tolerance_accepts_estimator_metadata() -> None:
     result = evaluate_tolerance(
-        {"length": 100.0, "width": 50.0, "height": None, "unit": "mm"},
+        {"length": 100.0, "width": 50.0, "unit": "mm"},
         {"length": 100.0, "width": 50.0},
         {"length": 2.0, "width": 2.0},
     )
 
     assert result["overall_status"] == "PASS"
     assert "height" not in result["dimensions"]
+
+
+def test_tolerance_rejects_non_2d_dimensions() -> None:
+    with pytest.raises(ValueError, match="Unsupported measured dimensions"):
+        evaluate_tolerance(
+            {"length": 100.0, "height": 10.0},
+            {"length": 100.0, "height": 10.0},
+            {"length": 2.0, "height": 2.0},
+        )
