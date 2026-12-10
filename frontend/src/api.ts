@@ -3,6 +3,7 @@ import type {
   InspectionHistoryRecord,
   InspectionSettings,
   MeasurementResponse,
+  SessionInspectionRecord,
 } from "./types";
 
 async function readJson<T>(response: Response): Promise<T> {
@@ -28,6 +29,9 @@ function appendSettings(form: FormData, settings: InspectionSettings): void {
   form.append("unit", settings.unit);
   form.append("conf_threshold", String(settings.confidence));
   form.append("denoise_method", "bilateral");
+  form.append("background_filter_mode", settings.backgroundFilterMode);
+  form.append("include_previews", String(settings.includePreviews));
+  form.append("packaging_clearance_mm", String(settings.packagingClearanceMm));
   form.append("nominal_length", String(settings.nominalLength));
   form.append("nominal_width", String(settings.nominalWidth));
   form.append("length_neg_tol", String(settings.lengthTolerance.neg_tol));
@@ -49,6 +53,9 @@ function settingsQuery(settings: InspectionSettings): string {
   params.set("unit", settings.unit);
   params.set("conf_threshold", String(settings.confidence));
   params.set("denoise_method", "bilateral");
+  params.set("background_filter_mode", settings.backgroundFilterMode);
+  params.set("include_previews", String(settings.includePreviews));
+  params.set("packaging_clearance_mm", String(settings.packagingClearanceMm));
   params.set("nominal_length", String(settings.nominalLength));
   params.set("nominal_width", String(settings.nominalWidth));
   params.set("length_neg_tol", String(settings.lengthTolerance.neg_tol));
@@ -96,4 +103,22 @@ export async function saveHistory(
       body: JSON.stringify({ records }),
     }),
   );
+}
+
+export async function uploadBackgroundReference(image: Blob): Promise<void> {
+  const form = new FormData(); form.append("image", image, "bare-desk.jpg");
+  const response = await fetch("/api/background-reference", { method: "POST", body: form });
+  if (!response.ok) throw new Error("Unable to save the bare-desk reference frame.");
+}
+
+export async function exportSession(format: "csv" | "pdf", records: SessionInspectionRecord[]): Promise<Blob> {
+  const response = await fetch(`/api/export/${format}`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ records }),
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw new Error(typeof body?.detail === "string" ? body.detail : `${format.toUpperCase()} export failed.`);
+  }
+  return response.blob();
 }

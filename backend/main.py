@@ -8,17 +8,22 @@ import cv2
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi import WebSocket, WebSocketDisconnect
+from fastapi.responses import Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from backend import database
+from backend.exports import build_csv, build_pdf
+from src.deformation import DeformationAnalyzer
+from src.preprocessing import capture_background
 from backend.schemas import (
     HealthResponse,
     InspectionHistoryRecord,
     InspectionHistorySaveRequest,
     MeasurementFormConfig,
     MeasurementResponse,
+    SessionExportRequest,
 )
 from config.settings import CUSTOM_MODEL_PATH, FALLBACK_MODEL_NAME, PROJECT_ROOT
 from src.pipeline import (
@@ -90,6 +95,9 @@ def _build_config(
     object_height_mm: float = 0.0,
     camera_distance_mm: float = 400.0,
     model_choice: str = "pretrained",
+    background_filter_mode: str = "off",
+    include_previews: bool = False,
+    packaging_clearance_mm: float = 10.0,
 ) -> tuple[MeasurementFormConfig, dict[str, float], dict[str, Any]]:
     """Validate form values and produce pipeline-ready dimensions/tolerances."""
     try:
@@ -104,6 +112,9 @@ def _build_config(
             unit=unit,
             conf_threshold=conf_threshold,
             denoise_method=denoise_method,
+            background_filter_mode=background_filter_mode,
+            include_previews=include_previews,
+            packaging_clearance_mm=packaging_clearance_mm,
             nominal_length=nominal_length,
             nominal_width=nominal_width,
             length_neg_tol=length_neg_tol,
@@ -148,6 +159,9 @@ def _run_pipeline(
             unit=config.unit,
             conf_threshold=config.conf_threshold,
             denoise_method=config.denoise_method,
+            background_filter_mode=config.background_filter_mode,
+            include_previews=config.include_previews,
+            packaging_clearance_mm=config.packaging_clearance_mm,
             nominal=nominal,
             tolerances=tolerances,
         )
@@ -197,6 +211,22 @@ def health() -> HealthResponse:
     )
 
 
+@app.post("/api/background-reference")
+async def set_background_reference(image: Annotated[UploadFile, File(...)]) -> dict[str, bool]:
+    """Store the user's captured bare-desk frame for desk subtraction."""
+    image_bytes = await image.read(MAX_IMAGE_BYTES + 1)
+    if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Background image must be non-empty and at most 25 MB.")
+    frame = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if frame is None:
+        raise HTTPException(status_code=422, detail="Unable to decode bare-desk reference image.")
+    try:
+        capture_background(frame)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return {"ready": True}
+
+
 @app.post("/api/measure", response_model=MeasurementResponse)
 async def measure(
     image: Annotated[UploadFile, File(...)],
@@ -216,6 +246,9 @@ async def measure(
     calibration_multiplier: Annotated[float, Form()] = 1.0,
     object_height_mm: Annotated[float, Form(ge=0)] = 0.0,
     camera_distance_mm: Annotated[float, Form(gt=0)] = 400.0,
+    background_filter_mode: Annotated[str, Form()] = "off",
+    include_previews: Annotated[bool, Form()] = False,
+    packaging_clearance_mm: Annotated[float, Form(ge=0, le=200)] = 10.0,
 ) -> dict[str, Any]:
     """Measure an uploaded image using multipart form controls."""
     image_bytes = await image.read(MAX_IMAGE_BYTES + 1)
@@ -238,6 +271,9 @@ async def measure(
         object_height_mm,
         camera_distance_mm,
         model_choice,
+        background_filter_mode,
+        include_previews,
+        packaging_clearance_mm,
     )
     return _run_pipeline(image_bytes, config, nominal, tolerances)
 
@@ -253,6 +289,7 @@ async def live(websocket: WebSocket) -> None:
 
     await websocket.accept()
     reset_live_tracker_state()
+    deformation_analyzer = DeformationAnalyzer()
     try:
         while True:
             packet = await websocket.receive_bytes()
@@ -301,6 +338,10 @@ async def live(websocket: WebSocket) -> None:
                     unit=config.unit,
                     conf_threshold=config.conf_threshold,
                     denoise_method=config.denoise_method,
+                    background_filter_mode=config.background_filter_mode,
+                    include_previews=config.include_previews,
+                    packaging_clearance_mm=config.packaging_clearance_mm,
+                    deformation_analyzer=deformation_analyzer,
                     nominal=nominal,
                     tolerances=tolerances,
                 )
@@ -333,6 +374,9 @@ def sample(
     calibration_multiplier: float = Query(default=1.0),
     object_height_mm: float = Query(default=0.0, ge=0),
     camera_distance_mm: float = Query(default=400.0, gt=0),
+    background_filter_mode: str = Query(default="off"),
+    include_previews: bool = Query(default=False),
+    packaging_clearance_mm: float = Query(default=10.0, ge=0, le=200),
 ) -> dict[str, Any]:
     """Generate and measure the built-in marker-and-rectangle demo."""
     config, nominal, tolerances = _build_config(
@@ -352,6 +396,9 @@ def sample(
         object_height_mm,
         camera_distance_mm,
         model_choice,
+        background_filter_mode,
+        include_previews,
+        packaging_clearance_mm,
     )
     try:
         return run_sample_measurement_pipeline(
@@ -365,6 +412,9 @@ def sample(
             unit=config.unit,
             conf_threshold=config.conf_threshold,
             denoise_method=config.denoise_method,
+            background_filter_mode=config.background_filter_mode,
+            include_previews=config.include_previews,
+            packaging_clearance_mm=config.packaging_clearance_mm,
             nominal=nominal,
             tolerances=tolerances,
         )
@@ -393,3 +443,17 @@ def save_history(
         database.save_inspection(record.model_dump())
         for record in request.records
     ]
+
+
+@app.post("/api/export/csv")
+def export_csv(request: SessionExportRequest) -> Response:
+    return Response(build_csv(request.records), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": "attachment; filename=irine-ai-session.csv"})
+
+
+@app.post("/api/export/pdf")
+def export_pdf(request: SessionExportRequest) -> Response:
+    try:
+        content = build_pdf(request.records)
+    except ImportError as error:
+        raise HTTPException(status_code=503, detail="Install fpdf2 for PDF export.") from error
+    return Response(content, media_type="application/pdf", headers={"Content-Disposition": "attachment; filename=irine-ai-session.pdf"})

@@ -26,7 +26,7 @@ _CONTOUR_FALLBACK_AFTER = 3
 _ACTIVE_MODEL_FILENAME: str | None = None
 _ACTIVE_MODEL_PATH: str | None = None
 _IGNORED_CLASSES = frozenset(
-    {"dining table", "chair", "couch", "bed", "tv"}
+    {"person", "dining table", "chair", "couch", "bed", "tv"}
 )
 _MIN_MASK_AREA_FRACTION = 0.015
 _NMS_IOU_THRESHOLD = 0.45
@@ -219,6 +219,25 @@ def _yolo_instances(
     return _class_agnostic_nms(detections)
 
 
+def _contains_ignored_class(results: Any) -> bool:
+    if not results:
+        return False
+    result = results[0]
+    boxes = getattr(result, "boxes", None)
+    if boxes is None:
+        return False
+    classes = _to_numpy(getattr(boxes, "cls", np.empty(0))).reshape(-1)
+    names = getattr(result, "names", {})
+    for raw_class_id in classes:
+        class_id = int(raw_class_id)
+        name = names.get(class_id, "") if isinstance(names, dict) else (
+            names[class_id] if isinstance(names, (list, tuple)) and class_id < len(names) else ""
+        )
+        if str(name).strip().lower() in _IGNORED_CLASSES:
+            return True
+    return False
+
+
 def _contour_fallback(
     image: np.ndarray,
     marker_mask: np.ndarray | None,
@@ -363,6 +382,7 @@ def _run_segmentation(
     if model_choice not in {"pretrained", "custom"}:
         raise ValueError("model_choice must be either 'pretrained' or 'custom'.")
     marker_mask = _exclusion_mask(exclude_polygon, image.shape[:2])
+    ignored_class_present = False
     with _INFERENCE_LOCK:
         model = _load_model(model_choice)
         custom_model_active = model_choice == "custom"
@@ -376,6 +396,8 @@ def _run_segmentation(
                     persist=True,
                     tracker="bytetrack.yaml",
                     conf=conf_threshold,
+                    iou=_NMS_IOU_THRESHOLD,
+                    agnostic_nms=True,
                     verbose=False,
                     retina_masks=True,
                 )
@@ -383,10 +405,13 @@ def _run_segmentation(
                 predictions = model.predict(
                     source=image,
                     conf=conf_threshold,
+                    iou=_NMS_IOU_THRESHOLD,
+                    agnostic_nms=True,
                     verbose=False,
                     retina_masks=True,
                 )
             detections = _yolo_instances(predictions, image, marker_mask)
+            ignored_class_present = _contains_ignored_class(predictions)
             detection_model_path: str | Path = primary_path
             if not detections and custom_model_active:
                 fallback_model = _load_fallback_model()
@@ -396,6 +421,8 @@ def _run_segmentation(
                         persist=True,
                         tracker="bytetrack.yaml",
                         conf=conf_threshold,
+                        iou=_NMS_IOU_THRESHOLD,
+                        agnostic_nms=True,
                         verbose=False,
                         retina_masks=True,
                     )
@@ -403,6 +430,8 @@ def _run_segmentation(
                     fallback_predictions = fallback_model.predict(
                         source=image,
                         conf=conf_threshold,
+                        iou=_NMS_IOU_THRESHOLD,
+                        agnostic_nms=True,
                         verbose=False,
                         retina_masks=True,
                     )
@@ -411,13 +440,14 @@ def _run_segmentation(
                     image,
                     marker_mask,
                 )
+                ignored_class_present = ignored_class_present or _contains_ignored_class(fallback_predictions)
                 detection_model_path = FALLBACK_MODEL_NAME
 
             if track:
                 _CONSECUTIVE_YOLO_MISSES = (
                     0 if detections else _CONSECUTIVE_YOLO_MISSES + 1
                 )
-            if not detections and (
+            if not detections and not ignored_class_present and (
                 not track
                 or _CONSECUTIVE_YOLO_MISSES >= _CONTOUR_FALLBACK_AFTER
             ):

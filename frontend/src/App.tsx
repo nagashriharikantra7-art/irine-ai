@@ -31,6 +31,8 @@ import {
   measureImage,
   runSample,
   saveHistory,
+  uploadBackgroundReference,
+  exportSession,
 } from "./api";
 import type {
   HealthResponse,
@@ -38,6 +40,8 @@ import type {
   InspectionSettings,
   LiveFrameResponse,
   MeasurementResponse,
+  OperationMode,
+  SessionInspectionRecord,
   Unit,
 } from "./types";
 
@@ -56,6 +60,10 @@ const initialSettings: InspectionSettings = {
   nominalWidth: 50,
   lengthTolerance: { neg_tol: 2, pos_tol: 2 },
   widthTolerance: { neg_tol: 2, pos_tol: 2 },
+  operationMode: "standard",
+  backgroundFilterMode: "off",
+  includePreviews: false,
+  packagingClearanceMm: 10,
 };
 
 function formatValue(value: number | null | undefined, unit: Unit): string {
@@ -110,6 +118,8 @@ function drawLiveHud(
   canvas: HTMLCanvasElement,
   frame: LiveFrameResponse | null,
   cameraDistanceMm: number,
+  operationMode: OperationMode,
+  clearanceMm: number,
 ): void {
   const context = canvas.getContext("2d");
   if (!context) return;
@@ -125,9 +135,8 @@ function drawLiveHud(
     frame.calibration_source,
     cameraDistanceMm,
   );
-  const ppmText = frame.ppm != null ? ` (${frame.ppm.toFixed(1)} px/mm)` : "";
   const statusLine =
-    `Irine AI · ${frame.model_filename} · Calib: ${calibrationLabel}${ppmText} · ${frame.latency_ms.toFixed(0)} ms`;
+    `Irine AI · ${frame.model_filename} · Calib: ${calibrationLabel} · ${frame.latency_ms.toFixed(0)} ms`;
   let statusFontSize = 11;
   context.font = `600 ${statusFontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
   while (
@@ -180,68 +189,35 @@ function drawLiveHud(
     if (points.length !== 4) continue;
 
     const [left, top, right, bottom] = object.bbox;
-    if (object.polygon.length >= 3) {
-      context.save();
-      context.globalAlpha = 0.18;
-      context.fillStyle = color;
-      context.beginPath();
-      object.polygon.forEach(([x, y], index) => {
-        if (index === 0) context.moveTo(x, y);
-        else context.lineTo(x, y);
-      });
-      context.closePath();
-      context.fill();
-      context.restore();
+    if (operationMode === "packaging") {
+      const paddingPx = (object.ppm ?? 0) * clearanceMm;
+      context.strokeStyle = "rgba(183,243,74,0.9)";
+      context.lineWidth = 1.5;
+      context.setLineDash([7, 5]);
+      context.strokeRect(left - paddingPx, top - paddingPx, right - left + 2 * paddingPx, bottom - top + 2 * paddingPx);
+      context.setLineDash([]);
+    }
+    const analysis = object.deformation;
+    if (operationMode === "deformation" && analysis && (analysis.status === "Possible Deformation" || analysis.status === "Deformation Detected") && object.polygon.length >= 3) {
+      context.strokeStyle = "#fb7185"; context.lineWidth = 3; context.beginPath();
+      object.polygon.forEach(([x, y], index) => index === 0 ? context.moveTo(x, y) : context.lineTo(x, y));
+      context.closePath(); context.stroke();
+      analysis.defect_points.forEach((point) => { context.beginPath(); context.arc(point.x, point.y, 4, 0, Math.PI * 2); context.fillStyle = "#fb7185"; context.fill(); });
     }
 
-    // Rotated bounding box (minAreaRect contour)
-    context.strokeStyle = color;
-    context.lineWidth = 2.5;
-    context.lineJoin = "round";
-    context.beginPath();
-    points.forEach(([x, y], index) => {
-      if (index === 0) context.moveTo(x, y);
-      else context.lineTo(x, y);
-    });
-    context.closePath();
-    context.stroke();
-
-    // Outer axis-aligned bounding box
-    context.strokeStyle = color;
-    context.lineWidth = 1;
-    context.setLineDash([4, 3]);
-    context.strokeRect(left, top, right - left, bottom - top);
-    context.setLineDash([]);
-
-    // Glowing anchor dot at object center
     const [centerX, centerY] = object.center;
-    context.save();
-    context.beginPath();
-    context.arc(centerX, centerY, 12, 0, Math.PI * 2);
-    context.fillStyle = color;
-    context.globalAlpha = 0.28;
-    context.fill();
-    context.restore();
-    context.beginPath();
-    context.arc(centerX, centerY, 8, 0, Math.PI * 2);
-    context.fillStyle = "rgba(8,10,16,0.9)";
-    context.fill();
-    context.beginPath();
-    context.arc(centerX, centerY, 5.5, 0, Math.PI * 2);
-    context.fillStyle = color;
-    context.fill();
 
     // Callout: object name | length x breadth | accuracy ± value unit
     const className = formatClassName(object.class_name);
     const marginMm = object.accuracy_margin_mm ?? 0.5;
     const marginText =
       object.unit === "cm"
-        ? `accuracy ± ${(marginMm / 10).toFixed(2)} cm`
-        : `accuracy ± ${marginMm.toFixed(1)} mm`;
+        ? `± ${(marginMm / 10).toFixed(2)} cm`
+        : `± ${marginMm.toFixed(1)} mm`;
     const label =
       object.length == null || object.width == null
         ? `${className} | CALIBRATION NEEDED`
-        : `${className} | ${object.length.toFixed(1)} x ${object.width.toFixed(1)} | ${marginText}`;
+        : `${className} | ${object.length.toFixed(1)} × ${object.width.toFixed(1)} ${object.unit} | ${marginText}`;
     let labelFontSize = 13;
     context.font = `700 ${labelFontSize}px ui-monospace, SFMono-Regular, Menlo, monospace`;
     while (
@@ -304,22 +280,6 @@ function drawLiveHud(
     context.fillText(label, pillX + 10, pillY + pillHeight / 2);
   }
 
-  // Scale locked indicator
-  if (frame.calibration_locked && frame.ppm != null) {
-    context.fillStyle = "rgba(7,16,23,0.82)";
-    context.beginPath();
-    context.roundRect(10, frame.frame_height - 34, 220, 24, 4);
-    context.fill();
-    context.fillStyle = "#f4d84a";
-    context.font = "600 11px ui-monospace, monospace";
-    context.textBaseline = "middle";
-    context.fillText(
-      "🔒 METRIC SCALE ACTIVE",
-      18,
-      frame.frame_height - 22,
-    );
-  }
-
   context.restore();
 }
 export default function App() {
@@ -330,6 +290,12 @@ export default function App() {
   const [history, setHistory] = useState<InspectionHistoryRecord[]>([]);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [busy, setBusy] = useState(false);
+  const [baselineRevision, setBaselineRevision] = useState(0);
+  const [livePreviewMode, setLivePreviewMode] = useState<"annotated" | "background_filtered" | "noise_reduced">("annotated");
+  const [livePreviewImages, setLivePreviewImages] = useState<{ background?: string | null; noise?: string | null }>({});
+  const [sessionLog, setSessionLog] = useState<SessionInspectionRecord[]>([]);
+  const [liveFrame, setLiveFrame] = useState<LiveFrameResponse | null>(null);
+  const [exporting, setExporting] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [cameraError, setCameraError] = useState("");
@@ -440,6 +406,10 @@ export default function App() {
       length_pos_tol: String(settings.lengthTolerance.pos_tol),
       width_neg_tol: String(settings.widthTolerance.neg_tol),
       width_pos_tol: String(settings.widthTolerance.pos_tol),
+      background_filter_mode: settings.backgroundFilterMode,
+      include_previews: String(settings.includePreviews),
+      packaging_clearance_mm: String(settings.packagingClearanceMm),
+      baseline_revision: String(baselineRevision),
     });
 
     const socketProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -506,6 +476,11 @@ export default function App() {
         }
       }
       liveFrameRef.current = overlayFrame;
+      setLiveFrame(overlayFrame);
+      setLivePreviewImages({
+        background: response.background_filtered_base64,
+        noise: response.noise_reduced_base64,
+      });
       const distanceStatus = response.distance_error
         ? ` · Distance unavailable: ${response.distance_error}`
         : response.depth_model
@@ -535,7 +510,7 @@ export default function App() {
           overlayCanvas.width = video.videoWidth;
           overlayCanvas.height = video.videoHeight;
         }
-        drawLiveHud(overlayCanvas, liveFrameRef.current, settings.cameraDistanceMm);
+        drawLiveHud(overlayCanvas, liveFrameRef.current, settings.cameraDistanceMm, settings.operationMode, settings.packagingClearanceMm);
 
         if (inFlightRef.current && timestamp - lastSentAt > 5000) {
           inFlightRef.current = false;
@@ -627,7 +602,7 @@ export default function App() {
       lastDetectedFrameRef.current = null;
       socket.close();
     };
-  }, [inputMode, stream, settings]);
+  }, [inputMode, stream, settings, baselineRevision]);
 
   const refreshHistory = useCallback(async () => {
     try {
@@ -689,6 +664,21 @@ export default function App() {
     }
   }
 
+  async function handleCaptureBareDesk() {
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!video || !canvas || !video.videoWidth || !video.videoHeight) {
+      setError("Start the webcam before capturing a bare-desk reference.");
+      return;
+    }
+    canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+    canvas.getContext("2d")?.drawImage(video, 0, 0);
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.9));
+    if (!blob) { setError("Unable to capture the bare-desk frame."); return; }
+    try { await uploadBackgroundReference(blob); setError(""); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : "Unable to save background reference."); }
+  }
+
   async function handleMeasure(event?: FormEvent) {
     event?.preventDefault();
     if (!imageFile) {
@@ -743,6 +733,55 @@ export default function App() {
     }
   }
 
+  function logCurrentMeasurement() {
+    const objects = result?.objects.map((object) => ({
+      object_class: object.class_name, length: object.dimensions.length, width: object.dimensions.width,
+      unit: object.dimensions.unit, precision_margin_mm: object.accuracy_margin_mm ?? null,
+      deformation_status: "Unable to Determine", packaging_tier: object.packaging?.box_tier ?? "",
+      packaging_dimensions: object.packaging ? `${object.packaging.recommended_internal_dimensions.length.toFixed(1)} × ${object.packaging.recommended_internal_dimensions.breadth.toFixed(1)} ${object.dimensions.unit}` : "",
+    })) ?? liveFrame?.objects.filter((object) => object.length != null && object.width != null).map((object) => ({
+      object_class: object.class_name, length: object.length!, width: object.width!, unit: object.unit,
+      precision_margin_mm: object.accuracy_margin_mm ?? null, deformation_status: object.deformation?.status ?? "Unable to Determine",
+      packaging_tier: object.packaging?.box_tier ?? "", packaging_dimensions: object.packaging ? `${object.packaging.recommended_internal_dimensions.length.toFixed(1)} × ${object.packaging.recommended_internal_dimensions.breadth.toFixed(1)} ${object.unit}` : "",
+    })) ?? [];
+    if (!objects.length) return;
+    const timestamp = new Date().toISOString();
+    setSessionLog((current) => [...current, ...objects.map((object) => ({ timestamp, ...object }))]);
+  }
+
+  async function handleSessionExport(format: "csv" | "pdf") {
+    if (!sessionLog.length) return;
+    setExporting(true);
+    setError("");
+    try {
+      const blob = await exportSession(format, sessionLog);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `irine-ai-session.${format}`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (cause) {
+      if (format === "pdf") {
+        try {
+          const fallback = await exportSession("csv", sessionLog);
+          const url = URL.createObjectURL(fallback);
+          const link = document.createElement("a");
+          link.href = url;
+          link.download = "irine-ai-session.csv";
+          link.click();
+          window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+          setError("PDF export is unavailable; downloaded the session as CSV instead.");
+        } catch (fallbackCause) {
+          setError(fallbackCause instanceof Error ? fallbackCause.message : "PDF and CSV export failed.");
+        }
+      } else {
+        setError(cause instanceof Error ? cause.message : "Unable to export CSV.");
+      }
+    }
+    finally { setExporting(false); }
+  }
+
   return (
     <div className="min-h-screen bg-ink text-slate-100">
       <header className="border-b border-white/10 bg-[#111c25]">
@@ -784,6 +823,35 @@ export default function App() {
             </div>
 
             <div className="space-y-5">
+              <div>
+                <label className="field-label">Operation mode</label>
+                <select className="field-input" value={settings.operationMode} onChange={(event) => {
+                  const mode = event.target.value as OperationMode;
+                  setSettings((current) => ({ ...current, operationMode: mode, includePreviews: mode === "background" }));
+                }}>
+                  <option value="standard">Standard 2D Measurement</option>
+                  <option value="background">Background Noise Filtering</option>
+                  <option value="deformation">Real-Time Deformation Detection</option>
+                  <option value="packaging">AI Smart Packaging Mode</option>
+                </select>
+              </div>
+              {settings.operationMode === "background" && <div className="space-y-3 rounded-lg border border-white/10 bg-white/[0.03] p-3">
+                <div>
+                  <label className="field-label">Filter mode</label>
+                  <select className="field-input" value={settings.backgroundFilterMode} onChange={(event) => updateSetting("backgroundFilterMode", event.target.value as InspectionSettings["backgroundFilterMode"])}>
+                    <option value="off">Off</option><option value="workspace_roi">Workspace ROI</option><option value="desk_subtraction">Bare Desk Subtraction</option>
+                  </select>
+                </div>
+                {settings.backgroundFilterMode === "desk_subtraction" && <button type="button" onClick={() => void handleCaptureBareDesk()} disabled={!stream} className="btn-secondary w-full py-2 text-xs">Capture Bare Desk</button>}
+                <div>
+                  <label className="field-label">Viewport preview</label>
+                  <select className="field-input" value={livePreviewMode} onChange={(event) => setLivePreviewMode(event.target.value as typeof livePreviewMode)}>
+                    <option value="annotated">Annotated</option><option value="background_filtered">Background-Filtered</option><option value="noise_reduced">Noise-Reduced</option>
+                  </select>
+                </div>
+              </div>}
+              {settings.operationMode === "deformation" && <button type="button" onClick={() => setBaselineRevision((value) => value + 1)} className="btn-secondary w-full text-xs">Lock Reference Baseline</button>}
+              {settings.operationMode === "packaging" && <NumberField label="Clearance Padding" suffix="mm" value={settings.packagingClearanceMm} min={0} max={200} onChange={(value) => updateSetting("packagingClearanceMm", value)} />}
               <div>
                 <label className="field-label">Segmentation model</label>
                 <select
@@ -1009,7 +1077,7 @@ export default function App() {
                 </button>
               </div>
             </div>
-            <div className="grid gap-4 p-5 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">
+            <div className={inputMode === "webcam" ? "block p-5" : "grid gap-4 p-5 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center"}>
               <div className="min-w-0">
                 {inputMode === "upload" ? (
                   <button
@@ -1033,7 +1101,7 @@ export default function App() {
                     </span>
                   </button>
                 ) : (
-                  <div className="relative aspect-video min-h-[180px] overflow-hidden rounded-xl border border-white/10 bg-black">
+                  <div className="relative aspect-video min-h-[180px] w-full overflow-hidden rounded-xl border border-white/10 bg-black">
                     {stream ? (
                       <video
                         ref={videoRef}
@@ -1047,9 +1115,10 @@ export default function App() {
                         {cameraError || "Connecting to camera…"}
                       </div>
                     )}
+                    {stream && settings.operationMode === "background" && livePreviewMode !== "annotated" && (livePreviewMode === "background_filtered" ? livePreviewImages.background : livePreviewImages.noise) && <img src={`data:image/png;base64,${livePreviewMode === "background_filtered" ? livePreviewImages.background : livePreviewImages.noise}`} alt="Live preprocessing preview" className="absolute inset-0 z-[1] h-full w-full object-contain" />}
                     <canvas
                       ref={overlayCanvasRef}
-                      className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+                      className="pointer-events-none absolute inset-0 z-[2] h-full w-full object-contain"
                     />
                     <canvas ref={canvasRef} className="hidden" />
                     {stream && !liveFrameRef.current && (
@@ -1077,7 +1146,7 @@ export default function App() {
               )}
             </div>
 
-            <div className="flex shrink-0 flex-col items-stretch gap-2 lg:w-[160px]">
+            <div className={inputMode === "webcam" ? "flex w-full justify-center gap-3 px-5 pb-4" : "flex shrink-0 flex-col items-stretch gap-2 lg:w-[160px]"}>
               <button
                 type="button"
                 onClick={() => void handleMeasure()}
@@ -1109,6 +1178,25 @@ export default function App() {
             </div>
           )}
         </section>
+
+        {(inputMode === "webcam" || result !== null) && <section className="panel-card space-y-4 p-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-sm font-semibold text-white">{inputMode === "webcam" ? "Live inspection results" : "Session inspection results"}</h2>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className="btn-secondary py-1.5 text-xs" onClick={logCurrentMeasurement}>Log Measurement</button>
+              <button type="button" className="btn-secondary py-1.5 text-xs" disabled={exporting || !sessionLog.length} onClick={() => void handleSessionExport("csv")}>Download CSV</button>
+              <button type="button" className="btn-secondary py-1.5 text-xs" disabled={exporting || !sessionLog.length} onClick={() => void handleSessionExport("pdf")}>Download PDF</button>
+            </div>
+          </div>
+          <div className="grid gap-3 md:grid-cols-2">
+            {(liveFrame?.objects ?? []).map((object) => <div key={object.track_id} className="rounded-xl border border-white/[0.08] bg-ink/60 p-4">
+              <div className="font-semibold text-white">{formatClassName(object.class_name)} · {object.length == null || object.width == null ? "Calibration required" : `${object.length.toFixed(1)} × ${object.width.toFixed(1)} ${object.unit}`}</div>
+              {settings.operationMode === "deformation" && object.deformation && <div className="mt-3 rounded-lg bg-white/[0.03] p-3 text-xs text-slate-300"><div className="font-semibold text-white">Deformation Analysis · {object.deformation.status}</div><div className="mt-1">{object.deformation.deformation_type} · Confidence {(object.deformation.confidence * 100).toFixed(0)}%</div><div className="mt-1">Reference {object.deformation.reference_dims ? `${object.deformation.reference_dims.length.toFixed(1)} × ${object.deformation.reference_dims.breadth.toFixed(1)} ${object.deformation.reference_dims.unit}` : "—"} → Current {object.deformation.current_dims ? `${object.deformation.current_dims.length.toFixed(1)} × ${object.deformation.current_dims.breadth.toFixed(1)} ${object.deformation.current_dims.unit}` : "—"}</div><div className="mt-1">ΔL {object.deformation.delta_pct?.length.toFixed(1) ?? "—"}% · ΔB {object.deformation.delta_pct?.breadth.toFixed(1) ?? "—"}%</div></div>}
+              {settings.operationMode === "packaging" && object.packaging && <div className="mt-3 rounded-lg bg-white/[0.03] p-3 text-xs text-slate-300"><div className="font-semibold text-white">Smart Packaging Recommendation</div><div className="mt-1">Actual {object.packaging.actual_dimensions.length.toFixed(1)} × {object.packaging.actual_dimensions.breadth.toFixed(1)} {object.unit} · Internal {object.packaging.recommended_internal_dimensions.length.toFixed(1)} × {object.packaging.recommended_internal_dimensions.breadth.toFixed(1)} {object.unit}</div><div>{object.packaging.box_tier} · {object.packaging.shape_profile} · {object.packaging.fragility_estimate}</div><div className="mt-1">Materials: {object.packaging.protective_materials.join(", ")}</div><div>Risks: {object.packaging.risk_alerts.join(" · ")}</div></div>}
+            </div>)}
+          </div>
+          {sessionLog.length > 0 && <div className="overflow-x-auto"><table className="w-full text-left text-xs"><thead><tr className="text-slate-500"><th className="py-2">Time</th><th>Name</th><th>Actual L × B</th><th>± mm</th><th>Deformation</th><th>Packaging</th></tr></thead><tbody>{sessionLog.map((row, index) => <tr key={`${row.timestamp}-${index}`} className="border-t border-white/[0.06] text-slate-300"><td className="py-2">{new Date(row.timestamp).toLocaleTimeString()}</td><td>{formatClassName(row.object_class)}</td><td>{row.length.toFixed(1)} × {row.width.toFixed(1)} {row.unit}</td><td>{row.precision_margin_mm?.toFixed(1) ?? "—"}</td><td>{row.deformation_status}</td><td>{row.packaging_tier} {row.packaging_dimensions}</td></tr>)}</tbody></table></div>}
+        </section>}
 
         {result && (
           <section className="panel-card overflow-hidden">
@@ -1196,15 +1284,18 @@ export default function App() {
                           </div>
                         </div>
                       </div>
+                      {settings.operationMode === "deformation" && <div className="mt-3 rounded-lg bg-white/[0.03] p-3 text-xs text-slate-300"><strong className="text-white">Deformation Analysis</strong><div className="mt-1">Status: Unable to Determine · Reference vs. current contour comparison requires a tracked live baseline.</div></div>}
+                      {settings.operationMode === "packaging" && object.packaging && <div className="mt-3 rounded-lg bg-white/[0.03] p-3 text-xs text-slate-300"><strong className="text-white">Smart Packaging Recommendation</strong><div className="mt-1">Actual {object.packaging.actual_dimensions.length.toFixed(1)} × {object.packaging.actual_dimensions.breadth.toFixed(1)} {object.dimensions.unit} · Internal {object.packaging.recommended_internal_dimensions.length.toFixed(1)} × {object.packaging.recommended_internal_dimensions.breadth.toFixed(1)} {object.dimensions.unit}</div><div>{object.packaging.box_tier} · {object.packaging.shape_profile}</div><div>{object.packaging.fragility_estimate}</div><div className="mt-1">Materials: {object.packaging.protective_materials.join(", ")}</div><div>Risks: {object.packaging.risk_alerts.join(" · ")}</div></div>}
                     </div>
                   );
                 })}
               </div>
 
+              {settings.operationMode === "background" && <select className="field-input mb-2" value={livePreviewMode} onChange={(event) => setLivePreviewMode(event.target.value as typeof livePreviewMode)}><option value="annotated">Annotated</option><option value="background_filtered">Background-Filtered</option><option value="noise_reduced">Noise-Reduced</option></select>}
               {result.annotated_image_base64 && (
                 <div className="relative overflow-hidden rounded-xl border border-white/10">
                   <img
-                    src={`data:image/png;base64,${result.annotated_image_base64}`}
+                    src={`data:image/png;base64,${livePreviewMode === "background_filtered" ? result.background_filtered_base64 ?? result.annotated_image_base64 : livePreviewMode === "noise_reduced" ? result.noise_reduced_base64 ?? result.annotated_image_base64 : result.annotated_image_base64}`}
                     alt="Annotated result"
                     className="w-full object-contain"
                   />

@@ -3,6 +3,8 @@ export type Status = "PASS" | "FAIL";
 export type LiveStatus = Status | "UNCALIBRATED";
 export type CalibrationMode = "aruco" | "auto" | "manual";
 export type ModelChoice = "pretrained" | "custom";
+export type OperationMode = "standard" | "background" | "deformation" | "packaging";
+export type BackgroundFilterMode = "off" | "workspace_roi" | "desk_subtraction";
 
 export interface DimensionTolerance {
   lower_limit: number;
@@ -34,6 +36,21 @@ export interface MeasurementObject {
   polygon: number[][];
   tolerance: ToleranceResult;
   status: Status;
+  packaging?: PackagingRecommendation;
+}
+
+export interface PackagingRecommendation {
+  category: string;
+  shape_profile: string;
+  fragility_estimate: string;
+  actual_dimensions: { length: number; breadth: number; unit: Unit };
+  clearance_padding_mm: number;
+  recommended_internal_dimensions: { length: number; breadth: number; unit: Unit };
+  box_tier: string;
+  footprint_fill_percent: number;
+  protective_materials: string[];
+  risk_alerts: string[];
+  solidity: number;
 }
 
 export interface MeasurementResponse {
@@ -49,6 +66,8 @@ export interface MeasurementResponse {
     homography: number[][] | null;
   };
   raw_pixel_dimensions: { length_px: number; width_px: number } | null;
+  background_filtered_base64?: string | null;
+  noise_reduced_base64?: string | null;
   latency_ms: number;
   original_image_base64: string;
   annotated_image_base64: string;
@@ -66,12 +85,24 @@ export interface LiveTrackedObject {
   center: number[];
   length: number | null;
   width: number | null;
-  accuracy_margin_mm?: number | null;
   pixel_dimensions: { length_px: number; width_px: number };
   distance_mm: number | null;
   unit: Unit;
   status: LiveStatus;
   ppm: number | null;
+  accuracy_margin_mm?: number | null;
+  deformation?: DeformationAnalysis;
+  packaging?: PackagingRecommendation;
+}
+
+export interface DeformationAnalysis {
+  status: "Normal" | "Possible Deformation" | "Deformation Detected" | "Unable to Determine";
+  deformation_type: string;
+  confidence: number;
+  reference_dims: { length: number; breadth: number; unit: Unit } | null;
+  current_dims: { length: number; breadth: number; unit: Unit } | null;
+  delta_pct: { length: number; breadth: number; aspect_ratio: number; solidity?: number; shape_distance?: number } | null;
+  defect_points: { x: number; y: number; depth_mm: number }[];
 }
 
 export interface LiveFrameResponse {
@@ -91,6 +122,8 @@ export interface LiveFrameResponse {
   frame_width: number;
   frame_height: number;
   raw_pixel_dimensions: { length_px: number; width_px: number } | null;
+  background_filtered_base64?: string | null;
+  noise_reduced_base64?: string | null;
   error?: string;
 }
 
@@ -131,4 +164,20 @@ export interface InspectionSettings {
   nominalWidth: number;
   lengthTolerance: Tolerance;
   widthTolerance: Tolerance;
+  operationMode: OperationMode;
+  backgroundFilterMode: BackgroundFilterMode;
+  includePreviews: boolean;
+  packagingClearanceMm: number;
+}
+
+export interface SessionInspectionRecord {
+  timestamp: string;
+  object_class: string;
+  length: number;
+  width: number;
+  unit: Unit;
+  precision_margin_mm: number | null;
+  deformation_status: string;
+  packaging_tier: string;
+  packaging_dimensions: string;
 }

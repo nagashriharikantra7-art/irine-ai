@@ -32,7 +32,9 @@ from src.monocular_depth import (
     MetricDepthEstimator,
     object_distance_mm,
 )
-from src.preprocessing import denoise_image, load_image
+from src.preprocessing import denoise_image, load_image, preprocess_frame
+from src.deformation import DeformationAnalyzer
+from src.packaging import recommend_packaging
 from src.segmentation import (
     get_active_model_path,
     reset_tracker,
@@ -65,6 +67,12 @@ _REASSOC_MAX_AREA_DIFF = 0.25
 _VELOCITY_MAX_PX_PER_FRAME = 20.0
 _AREA_JUMP_THRESHOLD = 0.25
 _SETTLE_FRAMES_REQUIRED = 2
+_NON_MEASURABLE_CLASSES = frozenset({"person", "dining table", "chair", "couch", "bed", "tv"})
+
+
+def _filter_background_classes(detections: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Guard the measurement layer from people or furniture labels."""
+    return [item for item in detections if str(item.get("class_name", "")).strip().lower() not in _NON_MEASURABLE_CLASSES]
 
 
 def reset_live_tracker_state() -> None:
@@ -222,6 +230,9 @@ def _run_measurement_pipeline(
     *,
     sample_mask: np.ndarray | None = None,
     model_choice: str = "pretrained",
+    background_filter_mode: str = "off",
+    include_previews: bool = False,
+    packaging_clearance_mm: float = 10.0,
 ) -> dict[str, Any]:
     """Run preprocessing, 2D calibration, segmentation, and tolerance checks."""
     _validate_config(
@@ -243,6 +254,10 @@ def _run_measurement_pipeline(
         if denoise_method == "none"
         else denoise_image(original_image, method=denoise_method)
     )
+    prepared_image = preprocess_frame(
+        image, mode=background_filter_mode, include_previews=include_previews,
+        denoise_method="none",
+    )
     calibration = get_pixels_per_metric(
         image,
         mode=calibration_mode,
@@ -259,7 +274,7 @@ def _run_measurement_pipeline(
     marker_corners = calibration["marker_corners"]
     if sample_mask is None:
         detections = segment_objects(
-            image,
+            prepared_image["image"],
             conf_threshold=conf_threshold,
             exclude_polygon=marker_corners,
             model_choice=model_choice,
@@ -277,6 +292,7 @@ def _run_measurement_pipeline(
                 "polygon": [],
             }
         ]
+    detections = _filter_background_classes(detections)
 
     prepared_detections: list[dict[str, Any]] = []
     for detection in detections:
@@ -365,6 +381,10 @@ def _run_measurement_pipeline(
             .tolist(),
             "tolerance": tolerance,
             "status": tolerance["overall_status"],
+            "packaging": recommend_packaging(
+                str(detection["class_name"]), contour, measurement["length"],
+                measurement["width"], unit, packaging_clearance_mm,
+            ),
         }
         if "track_id" in detection:
             item["track_id"] = int(detection["track_id"])
@@ -413,7 +433,7 @@ def _run_measurement_pipeline(
         if objects and all(item["status"] == "PASS" for item in objects)
         else "FAIL"
     )
-    return {
+    response = {
         "objects": objects,
         "model_filename": model_filename,
         "model_path": model_path,
@@ -442,6 +462,10 @@ def _run_measurement_pipeline(
         "original_image_base64": _encode_png(original_image),
         "annotated_image_base64": _encode_png(annotated_rgb, image_is_rgb=True),
     }
+    if include_previews:
+        response["background_filtered_base64"] = _encode_png(prepared_image["background_filtered"])
+        response["noise_reduced_base64"] = _encode_png(prepared_image["noise_reduced"])
+    return response
 
 
 def run_measurement_pipeline(
@@ -458,6 +482,9 @@ def run_measurement_pipeline(
     object_height_mm: float = 0.0,
     camera_distance_mm: float = 400.0,
     model_choice: str = "pretrained",
+    background_filter_mode: str = "off",
+    include_previews: bool = False,
+    packaging_clearance_mm: float = 10.0,
 ) -> dict[str, Any]:
     """Run the reusable 2D measurement service for an uploaded image."""
     return _run_measurement_pipeline(
@@ -474,6 +501,9 @@ def run_measurement_pipeline(
         object_height_mm,
         camera_distance_mm,
         model_choice=model_choice,
+        background_filter_mode=background_filter_mode,
+        include_previews=include_previews,
+        packaging_clearance_mm=packaging_clearance_mm,
     )
 
 
@@ -775,6 +805,10 @@ def run_live_frame(
     object_height_mm: float = 0.0,
     camera_distance_mm: float = 400.0,
     model_choice: str = "pretrained",
+    background_filter_mode: str = "off",
+    include_previews: bool = False,
+    packaging_clearance_mm: float = 10.0,
+    deformation_analyzer: DeformationAnalyzer | None = None,
 ) -> dict[str, Any]:
     """Track and measure a webcam frame without encoding full-frame images."""
     if frame.ndim != 3 or frame.shape[2] != 3 or frame.size == 0:
@@ -804,6 +838,10 @@ def run_live_frame(
         if denoise_method == "none"
         else denoise_image(frame, method=denoise_method)
     )
+    prepared_image = preprocess_frame(
+        processed, mode=background_filter_mode, include_previews=include_previews,
+        denoise_method="none",
+    )
     calibration = get_pixels_per_metric(
         processed,
         mode=calibration_mode,
@@ -815,11 +853,12 @@ def run_live_frame(
     )
     marker_corners = calibration["marker_corners"]
     detections = track_objects(
-        processed,
+        prepared_image["image"],
         conf_threshold=conf_threshold,
         exclude_polygon=marker_corners,
         model_choice=model_choice,
     )
+    detections = _filter_background_classes(detections)
     depth_map = None
     distance_error: str | None = None
     if estimate_distance and detections:
@@ -925,8 +964,7 @@ def run_live_frame(
                     "settled_count": _SETTLE_FRAMES_REQUIRED,
                     "jitter_mm": 0.0,
                 }
-            objects.append(
-                {
+            live_object = {
                     **base_object,
                     "length": None,
                     "width": None,
@@ -935,7 +973,11 @@ def run_live_frame(
                     "status": "UNCALIBRATED",
                     "ppm": None,
                 }
-            )
+            if deformation_analyzer is not None:
+                live_object["deformation"] = deformation_analyzer.analyze(
+                    track_id, contour, None, None, unit, None,
+                )
+            objects.append(live_object)
             continue
         measurement = estimate_dimensions(
             geometry["length_px"],
@@ -967,8 +1009,7 @@ def run_live_frame(
         measurement["width"] = width
         measurement["accuracy_margin_mm"] = accuracy_margin_mm
         tolerance = _tolerance_result(measurement, nominal_dimensions, tolerance_values)
-        objects.append(
-            {
+        live_object = {
                 **base_object,
                 "length": length,
                 "width": width,
@@ -976,8 +1017,16 @@ def run_live_frame(
                 "unit": unit,
                 "status": tolerance["overall_status"],
                 "ppm": float(measurement_ppm),
-            },
-        )
+                "packaging": recommend_packaging(
+                    str(detection.get("class_name", "object")), contour,
+                    length, width, unit, packaging_clearance_mm,
+                ),
+            }
+        if deformation_analyzer is not None:
+            live_object["deformation"] = deformation_analyzer.analyze(
+                track_id, contour, length, width, unit, float(measurement_ppm),
+            )
+        objects.append(live_object)
 
     _prune_expired_tracks(frame_idx)
 
@@ -986,7 +1035,7 @@ def run_live_frame(
         if detections and detections[0].get("model_path")
         else get_active_model_path()
     )
-    return {
+    response = {
         "objects": objects,
         "model_filename": Path(model_path).name,
         "model_path": model_path,
@@ -1015,6 +1064,10 @@ def run_live_frame(
         "calibration_locked": measurement_ppm is not None,
         "latency_ms": (time.perf_counter() - started_at) * 1000.0,
     }
+    if include_previews:
+        response["background_filtered_base64"] = _encode_png(prepared_image["background_filtered"])
+        response["noise_reduced_base64"] = _encode_png(prepared_image["noise_reduced"])
+    return response
 
 
 def run_sample_measurement_pipeline(
@@ -1031,6 +1084,9 @@ def run_sample_measurement_pipeline(
     object_height_mm: float = 0.0,
     camera_distance_mm: float = 400.0,
     model_choice: str = "pretrained",
+    background_filter_mode: str = "off",
+    include_previews: bool = False,
+    packaging_clearance_mm: float = 10.0,
 ) -> dict[str, Any]:
     """Generate and process the deterministic marker-and-object demo."""
     image_bytes, sample_mask = generate_sample_test_image(marker_size_mm)
@@ -1058,4 +1114,7 @@ def run_sample_measurement_pipeline(
         camera_distance_mm=camera_distance_mm,
         sample_mask=sample_mask,
         model_choice=model_choice,
+        background_filter_mode=background_filter_mode,
+        include_previews=include_previews,
+        packaging_clearance_mm=packaging_clearance_mm,
     )

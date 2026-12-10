@@ -262,6 +262,8 @@ def test_tracker_calls_yolo_persistently_and_preserves_track_ids(monkeypatch) ->
                 "persist": True,
                 "tracker": "bytetrack.yaml",
                 "conf": 0.15,
+                    "iou": 0.45,
+                    "agnostic_nms": True,
                 "verbose": False,
                 "retina_masks": True,
             }

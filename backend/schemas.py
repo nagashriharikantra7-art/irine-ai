@@ -69,6 +69,7 @@ class MeasuredObject(BaseModel):
     polygon: list[list[float]]
     tolerance: ToleranceResult
     status: InspectionStatus
+    packaging: dict[str, object] | None = None
 
 
 class CalibrationMetadata(BaseModel):
@@ -93,6 +94,8 @@ class MeasurementResponse(BaseModel):
     latency_ms: float
     original_image_base64: str
     annotated_image_base64: str
+    background_filtered_base64: str | None = None
+    noise_reduced_base64: str | None = None
 
 
 class InspectionHistoryCreate(BaseModel):
@@ -120,6 +123,22 @@ class InspectionHistoryRecord(InspectionHistoryCreate):
     id: int
 
 
+class SessionExportRecord(BaseModel):
+    timestamp: str
+    object_class: str
+    length: float
+    width: float
+    unit: MeasurementUnit
+    precision_margin_mm: float | None = None
+    deformation_status: str = "Unable to Determine"
+    packaging_tier: str = "Unavailable"
+    packaging_dimensions: str = "Unavailable"
+
+
+class SessionExportRequest(BaseModel):
+    records: list[SessionExportRecord] = Field(min_length=1, max_length=1000)
+
+
 class HealthResponse(BaseModel):
     """API and local model availability."""
 
@@ -143,6 +162,9 @@ class MeasurementFormConfig(BaseModel):
     unit: MeasurementUnit = "mm"
     conf_threshold: float = Field(default=0.15, ge=0, le=1)
     denoise_method: Literal["bilateral", "gaussian", "none"] = "bilateral"
+    background_filter_mode: Literal["off", "workspace_roi", "desk_subtraction"] = "off"
+    include_previews: bool = False
+    packaging_clearance_mm: float = Field(default=10.0, ge=0, le=200)
     nominal_length: float = Field(default=100.0, gt=0)
     nominal_width: float = Field(default=50.0, gt=0)
     length_neg_tol: float = Field(default=2.0, ge=0)

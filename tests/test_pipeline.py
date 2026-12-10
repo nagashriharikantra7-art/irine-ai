@@ -164,7 +164,7 @@ def test_pipeline_skips_metric_measurement_without_calibration(monkeypatch) -> N
         conf_threshold=0.15,
         denoise_method="none",
         nominal={"length": 100.0, "width": 50.0},
-        tolerances={},
+        tolerances={"length": 10.0, "width": 10.0},
     )
 
     assert result["objects"] == []
@@ -189,8 +189,13 @@ def test_uploaded_image_uses_focal_estimated_fallback(monkeypatch) -> None:
     monkeypatch.setattr(pipeline, "denoise_image", lambda source, method: source)
     monkeypatch.setattr(
         pipeline,
-        "compute_ppm_from_aruco",
-        lambda *args, **kwargs: (None, None),
+        "get_pixels_per_metric",
+        lambda *args, **kwargs: {
+            "ppm": 0.85,
+            "source": "focal_estimated",
+            "marker_corners": None,
+            "homography": None,
+        },
     )
     monkeypatch.setattr(
         pipeline,
@@ -233,7 +238,7 @@ def test_uploaded_image_uses_focal_estimated_fallback(monkeypatch) -> None:
         conf_threshold=0.15,
         denoise_method="none",
         nominal={"length": 200.0, "width": 80.0},
-        tolerances={},
+        tolerances={"length": 10.0, "width": 10.0},
         camera_distance_mm=400.0,
     )
 

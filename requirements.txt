@@ -9,3 +9,4 @@ pyyaml
 fastapi
 uvicorn[standard]
 python-multipart
+fpdf2
