@@ -1,0 +1,102 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  font-family: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  color: #e7edf1;
+  background: #101820;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-width: 320px;
+  min-height: 100vh;
+}
+
+button,
+input,
+select {
+  font: inherit;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+@layer components {
+  .panel-card {
+    @apply rounded-2xl border border-white/[0.08] bg-panel shadow-card;
+  }
+
+  .field-label {
+    @apply mb-2 block text-[11px] font-medium uppercase tracking-[0.08em] text-slate-400;
+  }
+
+  .field-input {
+    @apply w-full rounded-lg border border-white/10 bg-ink px-3 py-2 text-xs text-slate-200 outline-none transition placeholder:text-slate-600 focus:border-accent/50 focus:ring-1 focus:ring-accent/20;
+  }
+
+  .button-primary {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg bg-accent px-4 py-2.5 text-xs font-bold text-ink transition hover:bg-lime-300 disabled:hover:bg-accent;
+  }
+
+  .button-secondary {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-2.5 text-xs font-medium text-slate-200 transition hover:border-white/20 hover:bg-white/[0.08];
+  }
+
+  .button-quiet {
+    @apply rounded-lg px-3 py-2 text-xs text-slate-400 transition hover:bg-white/[0.05] hover:text-white;
+  }
+
+  .eyebrow {
+    @apply text-[10px] font-semibold tracking-[0.18em] text-accent;
+  }
+
+  .status-dot {
+    @apply inline-flex items-center gap-1.5 rounded-full px-2 py-1 text-[9px] font-bold tracking-wider;
+  }
+
+  .status-dot.pass {
+    @apply bg-accent/10 text-accent;
+  }
+
+  .status-dot.fail {
+    @apply bg-rose-400/10 text-rose-300;
+  }
+}
+
+.range-control {
+  width: 100%;
+  height: 4px;
+  appearance: none;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #b7f34a 0%, #b7f34a 50%, #293641 50%);
+  cursor: pointer;
+}
+
+.range-control::-webkit-slider-thumb {
+  width: 14px;
+  height: 14px;
+  appearance: none;
+  border: 2px solid #101820;
+  border-radius: 50%;
+  background: #b7f34a;
+  box-shadow: 0 0 0 2px rgba(183, 243, 74, 0.25);
+}
+
+.range-control::-moz-range-thumb {
+  width: 10px;
+  height: 10px;
+  border: 2px solid #101820;
+  border-radius: 50%;
+  background: #b7f34a;
+  box-shadow: 0 0 0 2px rgba(183, 243, 74, 0.25);
+}
