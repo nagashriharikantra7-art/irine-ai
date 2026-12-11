@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import logging
+import threading
 from datetime import datetime
 from typing import Any
 
@@ -20,6 +21,7 @@ from dashboard.components import (
 )
 from dashboard.visualizations import draw_measurement_overlay
 from src.pipeline import (
+    reset_live_tracker_state,
     run_live_frame,
     run_measurement_pipeline,
     run_sample_measurement_pipeline,
@@ -121,30 +123,59 @@ def _render_live_webcam(controls: dict[str, Any]) -> None:
         """Process each webcam frame with the shared 2D tracker and scale lock."""
 
         def __init__(self) -> None:
-            self.last_error: str | None = None
+            self._lock = threading.Lock()
+            self._controls = dict(controls)
+            self._nominal = dict(nominal)
+            self._tolerances = dict(tolerances)
+            self._last_error: str | None = None
+            reset_live_tracker_state()
+
+        def update_settings(
+            self,
+            new_controls: dict[str, Any],
+            new_nominal: dict[str, float],
+            new_tolerances: dict[str, dict[str, float]],
+        ) -> None:
+            """Refresh sidebar settings on the active WebRTC processor."""
+            with self._lock:
+                self._controls = dict(new_controls)
+                self._nominal = dict(new_nominal)
+                self._tolerances = dict(new_tolerances)
+
+        @property
+        def last_error(self) -> str | None:
+            with self._lock:
+                return self._last_error
 
         def recv(self, frame: Any) -> Any:
             bgr = frame.to_ndarray(format="bgr24")
+            with self._lock:
+                active_controls = dict(self._controls)
+                active_nominal = dict(self._nominal)
+                active_tolerances = dict(self._tolerances)
             try:
                 result = run_live_frame(
                     bgr,
-                    model_choice=controls["model_choice"],
-                    calibration_mode=controls["calibration_mode"],
-                    manual_ppm=controls["manual_ppm"],
-                    calibration_multiplier=controls["calibration_multiplier"],
-                    object_height_mm=controls["object_height_mm"],
-                    camera_distance_mm=controls["camera_distance_mm"],
-                    marker_size_mm=controls["marker_size_mm"],
-                    unit=controls["unit"],
-                    conf_threshold=controls["confidence"],
-                    denoise_method="bilateral" if controls["denoise"] else "none",
-                    nominal=nominal,
-                    tolerances=tolerances,
+                    model_choice=active_controls["model_choice"],
+                    calibration_mode=active_controls["calibration_mode"],
+                    manual_ppm=active_controls["manual_ppm"],
+                    calibration_multiplier=active_controls["calibration_multiplier"],
+                    object_height_mm=active_controls["object_height_mm"],
+                    camera_distance_mm=active_controls["camera_distance_mm"],
+                    marker_size_mm=active_controls["marker_size_mm"],
+                    unit=active_controls["unit"],
+                    conf_threshold=active_controls["confidence"],
+                    denoise_method="bilateral" if active_controls["denoise"] else "none",
+                    nominal=active_nominal,
+                    tolerances=active_tolerances,
                 )
             except (FileNotFoundError, RuntimeError, ValueError) as error:
-                self.last_error = str(error)
+                with self._lock:
+                    self._last_error = str(error)
                 logger.exception("Live Streamlit frame processing failed.")
                 return frame
+            with self._lock:
+                self._last_error = None
 
             overlay_detections = [
                 {
@@ -164,7 +195,9 @@ def _render_live_webcam(controls: dict[str, Any]) -> None:
             elif calibration_source == "manual":
                 calibration_label = "Manual"
             elif calibration_source == "focal_estimated":
-                calibration_label = f"Estimated ({int(round(controls['camera_distance_mm']))} mm dist)"
+                calibration_label = (
+                    f"Estimated ({int(round(active_controls['camera_distance_mm']))} mm dist)"
+                )
             else:
                 calibration_label = "Needed (ArUco / Manual)"
             ppm = result["ppm"]
@@ -172,6 +205,7 @@ def _render_live_webcam(controls: dict[str, Any]) -> None:
             debug_status = (
                 f"Irine AI · {result['model_filename']} · "
                 f"Calib: {calibration_label}{ppm_text} · "
+                f"Unit: {active_controls['unit']} · "
                 f"{result['latency_ms']:.0f} ms"
             )
             annotated_rgb = draw_measurement_overlay(
@@ -198,8 +232,10 @@ def _render_live_webcam(controls: dict[str, Any]) -> None:
         media_stream_constraints={"video": True, "audio": False},
         async_processing=True,
     )
-    if context.video_processor and context.video_processor.last_error:
-        st.error(context.video_processor.last_error)
+    if context.video_processor:
+        context.video_processor.update_settings(controls, nominal, tolerances)
+        if context.video_processor.last_error:
+            st.error(context.video_processor.last_error)
 
 
 def main() -> None:
@@ -208,22 +244,35 @@ def main() -> None:
     st.caption("Real-time computer vision metrology — measure physical objects with sub-millimeter precision.")
     controls = render_sidebar_controls()
     st.session_state.setdefault("history", [])
+    st.session_state.setdefault("live_real_time", True)
+    st.session_state.setdefault("show_sample_result", False)
+
+    if st.session_state.get("previous_input_mode") != controls["input_mode"]:
+        st.session_state["show_sample_result"] = False
+        st.session_state["previous_input_mode"] = controls["input_mode"]
 
     sample_clicked = st.button(
         "Generate & Run Sample Test Object",
         type="primary",
         use_container_width=True,
     )
+    if sample_clicked:
+        st.session_state["show_sample_result"] = True
+        if controls["input_mode"] == "Live Webcam":
+            st.session_state["live_real_time"] = False
+
     uploaded_file = None
     camera_image = None
-    if not sample_clicked and controls["input_mode"] == "Upload Image":
-        uploaded_file = st.file_uploader(
-            "Choose a JPG, PNG, or WEBP image",
-            type=("jpg", "jpeg", "png", "webp"),
-        )
-    elif not sample_clicked:
-        live_real_time = st.toggle("Live Real-Time Mode", value=True)
+    if controls["input_mode"] == "Upload Image":
+        if not sample_clicked:
+            uploaded_file = st.file_uploader(
+                "Choose a JPG, PNG, or WEBP image",
+                type=("jpg", "jpeg", "png", "webp"),
+            )
+    else:
+        live_real_time = st.toggle("Live Real-Time Mode", key="live_real_time")
         if live_real_time:
+            st.session_state["show_sample_result"] = False
             st.caption(
                 "The browser streams frames to the persistent tracker. Keep "
                 "the ArUco marker in view until the scale is locked."
@@ -231,26 +280,63 @@ def main() -> None:
             _render_live_webcam(controls)
             render_history_table(st.session_state["history"])
             return
-        camera_image = st.camera_input("Take a webcam snapshot")
+        if not sample_clicked:
+            camera_image = st.camera_input("Take a webcam snapshot")
+
+    if uploaded_file is not None or camera_image is not None:
+        st.session_state["show_sample_result"] = False
+
+    show_sample = sample_clicked or (
+        st.session_state["show_sample_result"]
+        and uploaded_file is None
+        and camera_image is None
+    )
+    latest = st.session_state.get("latest_inspection")
 
     try:
-        if sample_clicked:
-            result = run_sample_measurement_pipeline(
-                model_choice=controls["model_choice"],
-                calibration_mode=controls["calibration_mode"],
-                manual_ppm=controls["manual_ppm"],
-                calibration_multiplier=controls["calibration_multiplier"],
-                object_height_mm=controls["object_height_mm"],
-                camera_distance_mm=controls["camera_distance_mm"],
-                marker_size_mm=DEFAULT_MARKER_SIZE_MM,
-                unit=controls["unit"],
-                conf_threshold=controls["confidence"],
-                denoise_method="bilateral" if controls["denoise"] else "none",
-                nominal=_active_units(controls["nominal"], controls["unit"]),
-                tolerances=_active_tolerances(controls["tolerances"], controls["unit"]),
-            )
+        if show_sample:
+            sample_settings = {
+                "sample": True,
+                "model_choice": controls["model_choice"],
+                "calibration_mode": controls["calibration_mode"],
+                "manual_ppm": controls["manual_ppm"],
+                "calibration_multiplier": controls["calibration_multiplier"],
+                "object_height_mm": controls["object_height_mm"],
+                "camera_distance_mm": controls["camera_distance_mm"],
+                "marker_size_mm": DEFAULT_MARKER_SIZE_MM,
+                "unit": controls["unit"],
+                "confidence": controls["confidence"],
+                "denoise": controls["denoise"],
+                "nominal": controls["nominal"],
+                "tolerances": controls["tolerances"],
+            }
+            current_signature = _signature(b"sample", sample_settings)
+            if (
+                not sample_clicked
+                and latest is not None
+                and latest.get("is_sample")
+                and latest["signature"] == current_signature
+            ):
+                result = latest["result"]
+                record_new = False
+            else:
+                result = run_sample_measurement_pipeline(
+                    model_choice=controls["model_choice"],
+                    calibration_mode=controls["calibration_mode"],
+                    manual_ppm=controls["manual_ppm"],
+                    calibration_multiplier=controls["calibration_multiplier"],
+                    object_height_mm=controls["object_height_mm"],
+                    camera_distance_mm=controls["camera_distance_mm"],
+                    marker_size_mm=DEFAULT_MARKER_SIZE_MM,
+                    unit=controls["unit"],
+                    conf_threshold=controls["confidence"],
+                    denoise_method="bilateral" if controls["denoise"] else "none",
+                    nominal=_active_units(controls["nominal"], controls["unit"]),
+                    tolerances=_active_tolerances(controls["tolerances"], controls["unit"]),
+                )
+                record_new = True
             source_label = "Synthetic demo image"
-            image_bytes = None
+            is_sample = True
         elif uploaded_file is not None or camera_image is not None:
             input_file = uploaded_file if uploaded_file is not None else camera_image
             image_bytes = input_file.getvalue()
@@ -271,39 +357,34 @@ def main() -> None:
                 "nominal": controls["nominal"],
                 "tolerances": controls["tolerances"],
             }
-            signature = _signature(image_bytes, run_settings)
-            latest = st.session_state.get("latest_inspection")
-            if latest is not None and latest["signature"] == signature:
+            current_signature = _signature(image_bytes, run_settings)
+            if (
+                latest is not None
+                and not latest.get("is_sample")
+                and latest["signature"] == current_signature
+            ):
                 result = latest["result"]
+                record_new = False
             else:
                 result = _run_with_controls(image_bytes, controls)
+                record_new = True
+            is_sample = False
         else:
             st.info("Upload an image, take a webcam snapshot, or run the sample test.")
             render_history_table(st.session_state["history"])
             return
-    except (RuntimeError, ValueError) as error:
+    except (FileNotFoundError, RuntimeError, ValueError) as error:
+        st.session_state["show_sample_result"] = False
         st.error(str(error))
         render_history_table(st.session_state["history"])
         return
 
-    if sample_clicked:
-        current_signature = _signature(
-            base64.b64decode(result["original_image_base64"]),
-            {
-                "sample": True,
-                "unit": controls["unit"],
-                "nominal": controls["nominal"],
-                "tolerances": controls["tolerances"],
-            },
-        )
-    else:
-        current_signature = signature
-    latest = st.session_state.get("latest_inspection")
-    if sample_clicked or latest is None or latest["signature"] != current_signature:
+    if record_new:
         st.session_state["history"].extend(_record_history(result, source_label))
         st.session_state["latest_inspection"] = {
             "signature": current_signature,
             "result": result,
+            "is_sample": is_sample,
         }
 
     if not result["objects"]:
