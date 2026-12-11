@@ -1,6 +1,6 @@
 """Pydantic request and response models for the Irine AI API."""
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -171,3 +171,35 @@ class MeasurementFormConfig(BaseModel):
     length_pos_tol: float = Field(default=2.0, ge=0)
     width_neg_tol: float = Field(default=2.0, ge=0)
     width_pos_tol: float = Field(default=2.0, ge=0)
+
+
+class PackagingChatQuickReply(BaseModel):
+    """One-click material confirmation option for the Smart Packaging Chatbot."""
+
+    id: str
+    label: str
+
+
+class PackagingChatRequest(BaseModel):
+    """Request payload for interactive Smart Packaging Assistant replies."""
+
+    class_name: str = Field(min_length=1)
+    length: float = Field(gt=0)
+    breadth: float = Field(gt=0)
+    unit: MeasurementUnit = "mm"
+    base_clearance_mm: float = Field(default=10.0, ge=0, le=200)
+    message: str = ""
+    material_choice: Literal["glass_ceramic", "electronics", "plastic_metal", "soft_fabric"] | None = None
+    current_material: str | None = None
+    shape_profile: str | None = None
+    solidity: float | None = Field(default=None, ge=0, le=1)
+    circularity: float | None = Field(default=None, ge=0, le=1)
+
+
+class PackagingChatResponse(BaseModel):
+    """Chatbot response with updated recommendation and quick-reply choices."""
+
+    reply: str
+    recommendation: dict[str, Any]
+    quick_replies: list[PackagingChatQuickReply]
+    confirmed_material: str | None = None

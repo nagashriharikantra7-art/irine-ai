@@ -3,6 +3,8 @@ import type {
   InspectionHistoryRecord,
   InspectionSettings,
   MeasurementResponse,
+  PackagingChatRequest,
+  PackagingChatResponse,
   SessionInspectionRecord,
 } from "./types";
 
@@ -121,4 +123,16 @@ export async function exportSession(format: "csv" | "pdf", records: SessionInspe
     throw new Error(typeof body?.detail === "string" ? body.detail : `${format.toUpperCase()} export failed.`);
   }
   return response.blob();
+}
+
+export async function sendPackagingChat(
+  payload: PackagingChatRequest,
+): Promise<PackagingChatResponse> {
+  return readJson<PackagingChatResponse>(
+    await fetch("/api/packaging/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  );
 }

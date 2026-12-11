@@ -2,6 +2,8 @@ import {
   Activity,
   AlertCircle,
   ArrowDownToLine,
+  Box,
+  CheckCircle2,
   ChevronDown,
   CircleHelp,
   Clock3,
@@ -13,9 +15,13 @@ import {
   Layers3,
   LoaderCircle,
   LockKeyhole,
+  MessageSquare,
+  Package,
   Play,
+  RefreshCw,
   Ruler,
   ScanLine,
+  Send,
   Settings2,
   ShieldCheck,
   SlidersHorizontal,
@@ -31,6 +37,7 @@ import {
   measureImage,
   runSample,
   saveHistory,
+  sendPackagingChat,
   uploadBackgroundReference,
   exportSession,
 } from "./api";
@@ -41,6 +48,9 @@ import type {
   LiveFrameResponse,
   MeasurementResponse,
   OperationMode,
+  PackagingChatMessage,
+  PackagingChatQuickReply,
+  PackagingRecommendation,
   SessionInspectionRecord,
   Unit,
 } from "./types";
@@ -112,6 +122,72 @@ function downloadCsv(rows: InspectionHistoryRecord[]): void {
   link.download =   "irine-ai-history.csv";
   link.click();
   URL.revokeObjectURL(url);
+}
+
+function drawDashedClearanceOutline(
+  context: CanvasRenderingContext2D,
+  boxPoints: number[][] | undefined,
+  bbox: number[] | undefined,
+  paddingPx: number,
+): void {
+  if (paddingPx < 0 || !Number.isFinite(paddingPx)) return;
+  if (boxPoints && boxPoints.length === 4) {
+    const [p0, p1, , p3] = boxPoints;
+    const uX = p1[0] - p0[0];
+    const uY = p1[1] - p0[1];
+    const uLen = Math.hypot(uX, uY);
+    const vX = p3[0] - p0[0];
+    const vY = p3[1] - p0[1];
+    const vLen = Math.hypot(vX, vY);
+    if (uLen > 1 && vLen > 1) {
+      const uHatX = uX / uLen;
+      const uHatY = uY / uLen;
+      const vHatX = vX / vLen;
+      const vHatY = vY / vLen;
+      const cx =
+        (boxPoints[0][0] + boxPoints[1][0] + boxPoints[2][0] + boxPoints[3][0]) /
+        4;
+      const cy =
+        (boxPoints[0][1] + boxPoints[1][1] + boxPoints[2][1] + boxPoints[3][1]) /
+        4;
+      const expanded = boxPoints.map(([px, py]) => {
+        const dx = px - cx;
+        const dy = py - cy;
+        const signU = dx * uHatX + dy * uHatY >= 0 ? 1 : -1;
+        const signV = dx * vHatX + dy * vHatY >= 0 ? 1 : -1;
+        return [
+          px + signU * paddingPx * uHatX + signV * paddingPx * vHatX,
+          py + signU * paddingPx * uHatY + signV * paddingPx * vHatY,
+        ];
+      });
+      context.save();
+      context.strokeStyle = "rgba(183,243,74,0.85)";
+      context.lineWidth = 1.75;
+      context.setLineDash([7, 5]);
+      context.beginPath();
+      expanded.forEach(([x, y], index) =>
+        index === 0 ? context.moveTo(x, y) : context.lineTo(x, y),
+      );
+      context.closePath();
+      context.stroke();
+      context.restore();
+      return;
+    }
+  }
+  if (bbox && bbox.length === 4) {
+    const [left, top, right, bottom] = bbox;
+    context.save();
+    context.strokeStyle = "rgba(183,243,74,0.85)";
+    context.lineWidth = 1.75;
+    context.setLineDash([7, 5]);
+    context.strokeRect(
+      left - paddingPx,
+      top - paddingPx,
+      right - left + 2 * paddingPx,
+      bottom - top + 2 * paddingPx,
+    );
+    context.restore();
+  }
 }
 
 function drawLiveHud(
@@ -188,21 +264,10 @@ function drawLiveHud(
     const points = object.box_points;
     if (points.length !== 4) continue;
 
-    const [left, top, right, bottom] = object.bbox;
+    const [left, top, , bottom] = object.bbox;
     if (operationMode === "packaging") {
       const paddingPx = (object.ppm ?? 0) * clearanceMm;
-      context.strokeStyle = "rgba(183,243,74,0.9)";
-      context.lineWidth = 1.5;
-      context.setLineDash([7, 5]);
-      context.strokeRect(left - paddingPx, top - paddingPx, right - left + 2 * paddingPx, bottom - top + 2 * paddingPx);
-      context.setLineDash([]);
-    }
-    const analysis = object.deformation;
-    if (operationMode === "deformation" && analysis && (analysis.status === "Possible Deformation" || analysis.status === "Deformation Detected") && object.polygon.length >= 3) {
-      context.strokeStyle = "#fb7185"; context.lineWidth = 3; context.beginPath();
-      object.polygon.forEach(([x, y], index) => index === 0 ? context.moveTo(x, y) : context.lineTo(x, y));
-      context.closePath(); context.stroke();
-      analysis.defect_points.forEach((point) => { context.beginPath(); context.arc(point.x, point.y, 4, 0, Math.PI * 2); context.fillStyle = "#fb7185"; context.fill(); });
+      drawDashedClearanceOutline(context, points, object.bbox, paddingPx);
     }
 
     const [centerX, centerY] = object.center;
@@ -290,7 +355,6 @@ export default function App() {
   const [history, setHistory] = useState<InspectionHistoryRecord[]>([]);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [busy, setBusy] = useState(false);
-  const [baselineRevision, setBaselineRevision] = useState(0);
   const [livePreviewMode, setLivePreviewMode] = useState<"annotated" | "background_filtered" | "noise_reduced">("annotated");
   const [livePreviewImages, setLivePreviewImages] = useState<{ background?: string | null; noise?: string | null }>({});
   const [sessionLog, setSessionLog] = useState<SessionInspectionRecord[]>([]);
@@ -301,10 +365,29 @@ export default function App() {
   const [cameraError, setCameraError] = useState("");
   const [liveStatus, setLiveStatus] = useState("Connecting to live tracker…");
   const [stream, setStream] = useState<MediaStream | null>(null);
+  const [selectedPackagingIndex, setSelectedPackagingIndex] = useState(0);
+  const [chatMessages, setChatMessages] = useState<PackagingChatMessage[]>([]);
+  const [chatRecommendation, setChatRecommendation] = useState<PackagingRecommendation | null>(null);
+  const [confirmedMaterial, setConfirmedMaterial] = useState<string | null>(null);
+  const [quickReplies, setQuickReplies] = useState<PackagingChatQuickReply[]>([
+    { id: "glass_ceramic", label: "Glass / Ceramic (Fragile)" },
+    { id: "electronics", label: "Electronics" },
+    { id: "plastic_metal", label: "Plastic / Metal (Sturdy)" },
+    { id: "soft_fabric", label: "Soft / Fabric" },
+  ]);
+  const [chatInput, setChatInput] = useState("");
+  const [chatLoading, setChatLoading] = useState(false);
+  const [chatError, setChatError] = useState("");
   const videoRef = useRef<HTMLVideoElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
+  const resultImageRef = useRef<HTMLImageElement>(null);
+  const resultOverlayCanvasRef = useRef<HTMLCanvasElement>(null);
+  const activeClearanceRef = useRef(initialSettings.packagingClearanceMm);
+  const lastObjectKeyRef = useRef<string | null>(null);
+  const lastClearanceRef = useRef<number | null>(null);
+  const chatEndRef = useRef<HTMLDivElement>(null);
   const liveFrameRef = useRef<LiveFrameResponse | null>(null);
   const inFlightRef = useRef(false);
   const frameIdRef = useRef(0);
@@ -409,7 +492,6 @@ export default function App() {
       background_filter_mode: settings.backgroundFilterMode,
       include_previews: String(settings.includePreviews),
       packaging_clearance_mm: String(settings.packagingClearanceMm),
-      baseline_revision: String(baselineRevision),
     });
 
     const socketProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -510,7 +592,7 @@ export default function App() {
           overlayCanvas.width = video.videoWidth;
           overlayCanvas.height = video.videoHeight;
         }
-        drawLiveHud(overlayCanvas, liveFrameRef.current, settings.cameraDistanceMm, settings.operationMode, settings.packagingClearanceMm);
+        drawLiveHud(overlayCanvas, liveFrameRef.current, settings.cameraDistanceMm, settings.operationMode, activeClearanceRef.current);
 
         if (inFlightRef.current && timestamp - lastSentAt > 5000) {
           inFlightRef.current = false;
@@ -602,7 +684,212 @@ export default function App() {
       lastDetectedFrameRef.current = null;
       socket.close();
     };
-  }, [inputMode, stream, settings, baselineRevision]);
+  }, [inputMode, stream, settings]);
+
+  const packagingObjects = useMemo(() => {
+    if (inputMode === "webcam") {
+      return (liveFrame?.objects ?? [])
+        .filter((obj) => obj.length != null && obj.width != null)
+        .map((obj) => ({
+          key: `live:${obj.track_id}:${obj.class_name}:${obj.unit}`,
+          className: obj.class_name,
+          length: obj.length as number,
+          breadth: obj.width as number,
+          unit: obj.unit,
+          packaging: obj.packaging ?? null,
+        }));
+    }
+    return (result?.objects ?? []).map((obj, index) => ({
+      key: `upload:${index}:${obj.class_name}:${obj.dimensions.length.toFixed(1)}:${obj.dimensions.width.toFixed(1)}:${obj.dimensions.unit}`,
+      className: obj.class_name,
+      length: obj.dimensions.length,
+      breadth: obj.dimensions.width,
+      unit: obj.dimensions.unit,
+      packaging: obj.packaging ?? null,
+    }));
+  }, [inputMode, liveFrame, result]);
+
+  useEffect(() => {
+    if (selectedPackagingIndex >= packagingObjects.length) {
+      setSelectedPackagingIndex(0);
+    }
+  }, [packagingObjects.length, selectedPackagingIndex]);
+
+  const activePackagingObject =
+    packagingObjects[selectedPackagingIndex] ?? packagingObjects[0] ?? null;
+
+  const displayedPackaging =
+    chatRecommendation ?? activePackagingObject?.packaging ?? null;
+
+  const effectiveClearanceMm =
+    settings.operationMode === "packaging"
+      ? (displayedPackaging?.clearance_padding_mm ??
+        settings.packagingClearanceMm)
+      : settings.packagingClearanceMm;
+
+  useEffect(() => {
+    activeClearanceRef.current = effectiveClearanceMm;
+  }, [effectiveClearanceMm]);
+
+  const drawResultPackagingOverlay = useCallback(() => {
+    const img = resultImageRef.current;
+    const canvas = resultOverlayCanvasRef.current;
+    if (!img || !canvas) return;
+    const naturalWidth = img.naturalWidth;
+    const naturalHeight = img.naturalHeight;
+    if (!naturalWidth || !naturalHeight) return;
+    if (canvas.width !== naturalWidth || canvas.height !== naturalHeight) {
+      canvas.width = naturalWidth;
+      canvas.height = naturalHeight;
+    }
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    context.clearRect(0, 0, canvas.width, canvas.height);
+    if (
+      settings.operationMode !== "packaging" ||
+      !result ||
+      result.calibration.ppm == null
+    ) {
+      return;
+    }
+    const paddingPx = result.calibration.ppm * effectiveClearanceMm;
+    for (const obj of result.objects) {
+      drawDashedClearanceOutline(context, obj.box_points, undefined, paddingPx);
+    }
+  }, [effectiveClearanceMm, result, settings.operationMode]);
+
+  useEffect(() => {
+    drawResultPackagingOverlay();
+  }, [drawResultPackagingOverlay, livePreviewMode]);
+
+  const requestPackagingRecommendation = useCallback(
+    async (
+      target: NonNullable<typeof activePackagingObject>,
+      options?: {
+        message?: string;
+        materialChoice?: PackagingChatQuickReply["id"] | null;
+        materialOverride?: string | null;
+        appendUserText?: string | null;
+        resetThread?: boolean;
+      },
+    ) => {
+      const {
+        message = "",
+        materialChoice = null,
+        materialOverride = confirmedMaterial,
+        appendUserText = null,
+        resetThread = false,
+      } = options ?? {};
+      if (appendUserText) {
+        setChatMessages((prev) => [
+          ...prev,
+          {
+            id: `user-${Date.now()}-${Math.random()}`,
+            role: "user",
+            text: appendUserText,
+          },
+        ]);
+      }
+      setChatLoading(true);
+      setChatError("");
+      try {
+        const response = await sendPackagingChat({
+          class_name: target.className,
+          length: target.length,
+          breadth: target.breadth,
+          unit: target.unit,
+          base_clearance_mm: settings.packagingClearanceMm,
+          message,
+          material_choice: materialChoice,
+          current_material: resetThread ? null : materialOverride,
+          shape_profile: target.packaging?.shape_profile ?? null,
+          solidity: target.packaging?.solidity ?? null,
+          circularity: target.packaging?.circularity ?? null,
+        });
+        setChatRecommendation(response.recommendation);
+        setConfirmedMaterial(response.confirmed_material);
+        setQuickReplies(response.quick_replies);
+        const assistantMsg: PackagingChatMessage = {
+          id: `assistant-${Date.now()}-${Math.random()}`,
+          role: "assistant",
+          text: response.reply,
+          quickReplies: response.quick_replies,
+        };
+        setChatMessages((prev) =>
+          resetThread ? [assistantMsg] : [...prev, assistantMsg],
+        );
+      } catch (cause) {
+        setChatError(
+          cause instanceof Error
+            ? cause.message
+            : "Unable to reach Smart Packaging Assistant.",
+        );
+      } finally {
+        setChatLoading(false);
+      }
+    },
+    [confirmedMaterial, settings.packagingClearanceMm],
+  );
+
+  useEffect(() => {
+    if (settings.operationMode !== "packaging" || !activePackagingObject) {
+      if (!activePackagingObject) {
+        lastObjectKeyRef.current = null;
+        lastClearanceRef.current = null;
+        setChatMessages([]);
+        setChatRecommendation(null);
+        setConfirmedMaterial(null);
+      }
+      return;
+    }
+    const objectChanged = lastObjectKeyRef.current !== activePackagingObject.key;
+    const clearanceChanged =
+      lastClearanceRef.current !== settings.packagingClearanceMm;
+    if (!objectChanged && !clearanceChanged) return;
+    lastObjectKeyRef.current = activePackagingObject.key;
+    lastClearanceRef.current = settings.packagingClearanceMm;
+    if (objectChanged) {
+      setConfirmedMaterial(null);
+      void requestPackagingRecommendation(activePackagingObject, {
+        resetThread: true,
+        materialOverride: null,
+      });
+    } else {
+      void requestPackagingRecommendation(activePackagingObject, {
+        resetThread: false,
+        materialOverride: confirmedMaterial,
+      });
+    }
+  }, [
+    activePackagingObject,
+    confirmedMaterial,
+    requestPackagingRecommendation,
+    settings.operationMode,
+    settings.packagingClearanceMm,
+  ]);
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, [chatMessages]);
+
+  function handlePackagingQuickReply(option: PackagingChatQuickReply) {
+    if (!activePackagingObject || chatLoading) return;
+    void requestPackagingRecommendation(activePackagingObject, {
+      materialChoice: option.id,
+      appendUserText: option.label,
+    });
+  }
+
+  function handlePackagingChatSubmit(event: FormEvent) {
+    event.preventDefault();
+    const trimmed = chatInput.trim();
+    if (!trimmed || !activePackagingObject || chatLoading) return;
+    setChatInput("");
+    void requestPackagingRecommendation(activePackagingObject, {
+      message: trimmed,
+      appendUserText: trimmed,
+    });
+  }
 
   const refreshHistory = useCallback(async () => {
     try {
@@ -737,12 +1024,19 @@ export default function App() {
     const objects = result?.objects.map((object) => ({
       object_class: object.class_name, length: object.dimensions.length, width: object.dimensions.width,
       unit: object.dimensions.unit, precision_margin_mm: object.accuracy_margin_mm ?? null,
-      deformation_status: "Unable to Determine", packaging_tier: object.packaging?.box_tier ?? "",
-      packaging_dimensions: object.packaging ? `${object.packaging.recommended_internal_dimensions.length.toFixed(1)} × ${object.packaging.recommended_internal_dimensions.breadth.toFixed(1)} ${object.dimensions.unit}` : "",
+      deformation_status: "N/A",
+      packaging_tier: (chatRecommendation ?? object.packaging)?.box_tier ?? "",
+      packaging_dimensions: (chatRecommendation ?? object.packaging)
+        ? `${(chatRecommendation ?? object.packaging)!.recommended_internal_dimensions.length.toFixed(1)} × ${(chatRecommendation ?? object.packaging)!.recommended_internal_dimensions.breadth.toFixed(1)} ${object.dimensions.unit}`
+        : "",
     })) ?? liveFrame?.objects.filter((object) => object.length != null && object.width != null).map((object) => ({
       object_class: object.class_name, length: object.length!, width: object.width!, unit: object.unit,
-      precision_margin_mm: object.accuracy_margin_mm ?? null, deformation_status: object.deformation?.status ?? "Unable to Determine",
-      packaging_tier: object.packaging?.box_tier ?? "", packaging_dimensions: object.packaging ? `${object.packaging.recommended_internal_dimensions.length.toFixed(1)} × ${object.packaging.recommended_internal_dimensions.breadth.toFixed(1)} ${object.unit}` : "",
+      precision_margin_mm: object.accuracy_margin_mm ?? null,
+      deformation_status: "N/A",
+      packaging_tier: (chatRecommendation ?? object.packaging)?.box_tier ?? "",
+      packaging_dimensions: (chatRecommendation ?? object.packaging)
+        ? `${(chatRecommendation ?? object.packaging)!.recommended_internal_dimensions.length.toFixed(1)} × ${(chatRecommendation ?? object.packaging)!.recommended_internal_dimensions.breadth.toFixed(1)} ${object.unit}`
+        : "",
     })) ?? [];
     if (!objects.length) return;
     const timestamp = new Date().toISOString();
@@ -825,33 +1119,93 @@ export default function App() {
             <div className="space-y-5">
               <div>
                 <label className="field-label">Operation mode</label>
-                <select className="field-input" value={settings.operationMode} onChange={(event) => {
-                  const mode = event.target.value as OperationMode;
-                  setSettings((current) => ({ ...current, operationMode: mode, includePreviews: mode === "background" }));
-                }}>
-                  <option value="standard">Standard 2D Measurement</option>
-                  <option value="background">Background Noise Filtering</option>
-                  <option value="deformation">Real-Time Deformation Detection</option>
-                  <option value="packaging">AI Smart Packaging Mode</option>
-                </select>
+                <div className="relative">
+                  <select
+                    className="field-input appearance-none pr-9"
+                    value={settings.operationMode}
+                    onChange={(event) => {
+                      const mode = event.target.value as OperationMode;
+                      setSettings((current) => ({
+                        ...current,
+                        operationMode: mode,
+                        includePreviews: mode === "background",
+                      }));
+                    }}
+                  >
+                    <option value="standard">Standard 2D Measurement</option>
+                    <option value="background">Background Noise Filtering</option>
+                    <option value="packaging">Smart Packaging Assistant</option>
+                  </select>
+                  <ChevronDown
+                    className="pointer-events-none absolute right-3 top-3 text-slate-500"
+                    size={15}
+                  />
+                </div>
               </div>
-              {settings.operationMode === "background" && <div className="space-y-3 rounded-lg border border-white/10 bg-white/[0.03] p-3">
-                <div>
-                  <label className="field-label">Filter mode</label>
-                  <select className="field-input" value={settings.backgroundFilterMode} onChange={(event) => updateSetting("backgroundFilterMode", event.target.value as InspectionSettings["backgroundFilterMode"])}>
-                    <option value="off">Off</option><option value="workspace_roi">Workspace ROI</option><option value="desk_subtraction">Bare Desk Subtraction</option>
-                  </select>
+              {settings.operationMode === "background" && (
+                <div className="space-y-3 rounded-lg border border-white/10 bg-white/[0.03] p-3">
+                  <div>
+                    <label className="field-label">Filter mode</label>
+                    <select
+                      className="field-input"
+                      value={settings.backgroundFilterMode}
+                      onChange={(event) =>
+                        updateSetting(
+                          "backgroundFilterMode",
+                          event.target
+                            .value as InspectionSettings["backgroundFilterMode"],
+                        )
+                      }
+                    >
+                      <option value="off">Off</option>
+                      <option value="workspace_roi">Workspace ROI</option>
+                      <option value="desk_subtraction">
+                        Bare Desk Subtraction
+                      </option>
+                    </select>
+                  </div>
+                  {settings.backgroundFilterMode === "desk_subtraction" && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCaptureBareDesk()}
+                      disabled={!stream}
+                      className="btn-secondary w-full py-2 text-xs"
+                    >
+                      Capture Bare Desk
+                    </button>
+                  )}
+                  <div>
+                    <label className="field-label">Viewport preview</label>
+                    <select
+                      className="field-input"
+                      value={livePreviewMode}
+                      onChange={(event) =>
+                        setLivePreviewMode(
+                          event.target.value as typeof livePreviewMode,
+                        )
+                      }
+                    >
+                      <option value="annotated">Annotated</option>
+                      <option value="background_filtered">
+                        Background-Filtered
+                      </option>
+                      <option value="noise_reduced">Noise-Reduced</option>
+                    </select>
+                  </div>
                 </div>
-                {settings.backgroundFilterMode === "desk_subtraction" && <button type="button" onClick={() => void handleCaptureBareDesk()} disabled={!stream} className="btn-secondary w-full py-2 text-xs">Capture Bare Desk</button>}
-                <div>
-                  <label className="field-label">Viewport preview</label>
-                  <select className="field-input" value={livePreviewMode} onChange={(event) => setLivePreviewMode(event.target.value as typeof livePreviewMode)}>
-                    <option value="annotated">Annotated</option><option value="background_filtered">Background-Filtered</option><option value="noise_reduced">Noise-Reduced</option>
-                  </select>
-                </div>
-              </div>}
-              {settings.operationMode === "deformation" && <button type="button" onClick={() => setBaselineRevision((value) => value + 1)} className="btn-secondary w-full text-xs">Lock Reference Baseline</button>}
-              {settings.operationMode === "packaging" && <NumberField label="Clearance Padding" suffix="mm" value={settings.packagingClearanceMm} min={0} max={200} onChange={(value) => updateSetting("packagingClearanceMm", value)} />}
+              )}
+              {settings.operationMode === "packaging" && (
+                <NumberField
+                  label="Base Clearance Padding"
+                  suffix="mm"
+                  value={settings.packagingClearanceMm}
+                  min={0}
+                  max={200}
+                  onChange={(value) =>
+                    updateSetting("packagingClearanceMm", value)
+                  }
+                />
+              )}
               <div>
                 <label className="field-label">Segmentation model</label>
                 <select
@@ -1179,6 +1533,232 @@ export default function App() {
           )}
         </section>
 
+        {settings.operationMode === "packaging" && (
+          <section className="panel-card overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.08] px-5 py-4">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Package size={16} className="text-accent" />
+                Smart Packaging &amp; Chatbot
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {activePackagingObject && (
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-accent/15 px-3 py-1 font-mono text-xs font-semibold text-accent">
+                    {formatClassName(activePackagingObject.className)} ·{" "}
+                    {activePackagingObject.length.toFixed(1)} ×{" "}
+                    {activePackagingObject.breadth.toFixed(1)}{" "}
+                    {activePackagingObject.unit}
+                  </span>
+                )}
+                {activePackagingObject && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void requestPackagingRecommendation(activePackagingObject, {
+                        materialOverride: confirmedMaterial,
+                      })
+                    }
+                    disabled={chatLoading}
+                    className="btn-secondary flex items-center gap-1.5 py-1.5 text-xs"
+                  >
+                    <RefreshCw
+                      size={12}
+                      className={chatLoading ? "animate-spin" : ""}
+                    />
+                    Sync dimensions
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {!activePackagingObject ? (
+              <div className="p-5 text-xs text-slate-400">
+                Measure an uploaded image, run a sample, or place a calibrated
+                object in the live webcam view to compute recommended internal
+                box dimensions and start the interactive Smart Packaging
+                Assistant.
+              </div>
+            ) : (
+              <div className="space-y-5 p-5">
+                {packagingObjects.length > 1 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] uppercase tracking-wider text-slate-500">
+                      Detected objects:
+                    </span>
+                    {packagingObjects.map((item, idx) => (
+                      <button
+                        key={item.key}
+                        type="button"
+                        onClick={() => setSelectedPackagingIndex(idx)}
+                        className={`rounded-full border px-3 py-1 text-xs font-medium transition ${
+                          idx === selectedPackagingIndex
+                            ? "border-accent bg-accent/15 text-accent"
+                            : "border-white/10 bg-white/[0.03] text-slate-300 hover:border-white/20"
+                        }`}
+                      >
+                        {formatClassName(item.className)} (
+                        {item.length.toFixed(1)} × {item.breadth.toFixed(1)}{" "}
+                        {item.unit})
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {displayedPackaging && (
+                  <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                    <div className="rounded-xl border border-white/[0.08] bg-ink/60 p-3.5">
+                      <div className="text-[10px] uppercase tracking-wider text-slate-500">
+                        Actual measured size
+                      </div>
+                      <div className="mt-1 font-mono text-sm font-semibold text-white">
+                        {displayedPackaging.actual_dimensions.length.toFixed(1)}{" "}
+                        ×{" "}
+                        {displayedPackaging.actual_dimensions.breadth.toFixed(1)}{" "}
+                        {displayedPackaging.actual_dimensions.unit}
+                      </div>
+                      <div className="mt-1 text-[11px] text-slate-400">
+                        {displayedPackaging.shape_profile}
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-accent/25 bg-accent/[0.05] p-3.5">
+                      <div className="text-[10px] uppercase tracking-wider text-accent">
+                        Recommended internal box
+                      </div>
+                      <div className="mt-1 font-mono text-sm font-semibold text-white">
+                        {displayedPackaging.recommended_internal_dimensions.length.toFixed(
+                          1,
+                        )}{" "}
+                        ×{" "}
+                        {displayedPackaging.recommended_internal_dimensions.breadth.toFixed(
+                          1,
+                        )}{" "}
+                        {displayedPackaging.recommended_internal_dimensions.unit}
+                      </div>
+                      <div className="mt-1 text-[11px] text-slate-300">
+                        +{displayedPackaging.clearance_padding_mm.toFixed(0)} mm
+                        cushioning / side
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-white/[0.08] bg-ink/60 p-3.5">
+                      <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-slate-500">
+                        <Box size={11} />
+                        Box tier &amp; 2D fill
+                      </div>
+                      <div className="mt-1 font-mono text-sm font-semibold text-cyan-300">
+                        {displayedPackaging.box_tier}
+                      </div>
+                      <div className="mt-1 text-[11px] text-slate-400">
+                        {displayedPackaging.footprint_fill_percent.toFixed(1)}%
+                        footprint fill
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-white/[0.08] bg-ink/60 p-3.5">
+                      <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-slate-500">
+                        <CheckCircle2 size={11} />
+                        Material &amp; fragility
+                      </div>
+                      <div className="mt-1 text-xs font-semibold text-white">
+                        {displayedPackaging.material_certainty ??
+                          "Pending check"}
+                      </div>
+                      <div className="mt-1 text-[11px] text-slate-400">
+                        {displayedPackaging.fragility_estimate}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="rounded-xl border border-white/[0.08] bg-ink/70 p-4">
+                  <div className="mb-3 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                      <MessageSquare size={14} className="text-accent" />
+                      Smart Packaging Assistant Chat
+                    </div>
+                    {chatLoading && (
+                      <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-400">
+                        <LoaderCircle size={12} className="animate-spin" />
+                        Updating plan…
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="max-h-72 space-y-3 overflow-y-auto pr-1">
+                    {chatMessages.map((msg) => (
+                      <div
+                        key={msg.id}
+                        className={`flex ${
+                          msg.role === "user" ? "justify-end" : "justify-start"
+                        }`}
+                      >
+                        <div
+                          className={`max-w-[90%] whitespace-pre-line rounded-xl px-3.5 py-2.5 text-xs leading-relaxed ${
+                            msg.role === "user"
+                              ? "bg-accent text-ink font-medium"
+                              : "border border-white/10 bg-white/[0.04] text-slate-200"
+                          }`}
+                        >
+                          {msg.text}
+                        </div>
+                      </div>
+                    ))}
+                    <div ref={chatEndRef} />
+                  </div>
+
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    {quickReplies.map((option) => {
+                      const activeChip = confirmedMaterial === option.id;
+                      return (
+                        <button
+                          key={option.id}
+                          type="button"
+                          disabled={chatLoading}
+                          onClick={() => handlePackagingQuickReply(option)}
+                          className={`rounded-full border px-3 py-1.5 text-xs font-medium transition ${
+                            activeChip
+                              ? "border-accent bg-accent/20 text-accent"
+                              : "border-white/15 bg-white/[0.04] text-slate-200 hover:border-accent/50 hover:bg-accent/10"
+                          }`}
+                        >
+                          {option.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <form
+                    onSubmit={handlePackagingChatSubmit}
+                    className="mt-3 flex gap-2"
+                  >
+                    <input
+                      type="text"
+                      value={chatInput}
+                      onChange={(event) => setChatInput(event.target.value)}
+                      placeholder="Reply with material or ask a packing question (e.g. 'It's glass', 'Can I use a poly mailer?')…"
+                      className="field-input flex-1"
+                    />
+                    <button
+                      type="submit"
+                      disabled={chatLoading || !chatInput.trim()}
+                      className="btn-primary shrink-0 px-4 py-2 text-xs"
+                    >
+                      <Send size={13} />
+                      Send
+                    </button>
+                  </form>
+
+                  {chatError && (
+                    <div className="mt-2 text-xs text-rose-400">
+                      {chatError}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </section>
+        )}
+
         {(inputMode === "webcam" || result !== null) && <section className="panel-card space-y-4 p-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 className="text-sm font-semibold text-white">{inputMode === "webcam" ? "Live inspection results" : "Session inspection results"}</h2>
@@ -1189,13 +1769,70 @@ export default function App() {
             </div>
           </div>
           <div className="grid gap-3 md:grid-cols-2">
-            {(liveFrame?.objects ?? []).map((object) => <div key={object.track_id} className="rounded-xl border border-white/[0.08] bg-ink/60 p-4">
-              <div className="font-semibold text-white">{formatClassName(object.class_name)} · {object.length == null || object.width == null ? "Calibration required" : `${object.length.toFixed(1)} × ${object.width.toFixed(1)} ${object.unit}`}</div>
-              {settings.operationMode === "deformation" && object.deformation && <div className="mt-3 rounded-lg bg-white/[0.03] p-3 text-xs text-slate-300"><div className="font-semibold text-white">Deformation Analysis · {object.deformation.status}</div><div className="mt-1">{object.deformation.deformation_type} · Confidence {(object.deformation.confidence * 100).toFixed(0)}%</div><div className="mt-1">Reference {object.deformation.reference_dims ? `${object.deformation.reference_dims.length.toFixed(1)} × ${object.deformation.reference_dims.breadth.toFixed(1)} ${object.deformation.reference_dims.unit}` : "—"} → Current {object.deformation.current_dims ? `${object.deformation.current_dims.length.toFixed(1)} × ${object.deformation.current_dims.breadth.toFixed(1)} ${object.deformation.current_dims.unit}` : "—"}</div><div className="mt-1">ΔL {object.deformation.delta_pct?.length.toFixed(1) ?? "—"}% · ΔB {object.deformation.delta_pct?.breadth.toFixed(1) ?? "—"}%</div></div>}
-              {settings.operationMode === "packaging" && object.packaging && <div className="mt-3 rounded-lg bg-white/[0.03] p-3 text-xs text-slate-300"><div className="font-semibold text-white">Smart Packaging Recommendation</div><div className="mt-1">Actual {object.packaging.actual_dimensions.length.toFixed(1)} × {object.packaging.actual_dimensions.breadth.toFixed(1)} {object.unit} · Internal {object.packaging.recommended_internal_dimensions.length.toFixed(1)} × {object.packaging.recommended_internal_dimensions.breadth.toFixed(1)} {object.unit}</div><div>{object.packaging.box_tier} · {object.packaging.shape_profile} · {object.packaging.fragility_estimate}</div><div className="mt-1">Materials: {object.packaging.protective_materials.join(", ")}</div><div>Risks: {object.packaging.risk_alerts.join(" · ")}</div></div>}
-            </div>)}
+            {(liveFrame?.objects ?? []).map((object) => {
+              const marginMm = object.accuracy_margin_mm ?? 0.5;
+              const marginText =
+                object.unit === "cm"
+                  ? `± ${(marginMm / 10).toFixed(2)} cm`
+                  : `± ${marginMm.toFixed(1)} mm`;
+              return (
+                <div
+                  key={object.track_id}
+                  className="rounded-xl border border-white/[0.08] bg-ink/60 p-4"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-semibold text-white">
+                      {formatClassName(object.class_name)} ·{" "}
+                      {object.length == null || object.width == null
+                        ? "Calibration required"
+                        : `${object.length.toFixed(1)} × ${object.width.toFixed(1)} ${object.unit}`}
+                    </div>
+                    {object.length != null && object.width != null && (
+                      <span className="rounded-full bg-cyan-400/15 px-2.5 py-0.5 font-mono text-xs font-semibold text-cyan-300">
+                        {marginText}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
           </div>
-          {sessionLog.length > 0 && <div className="overflow-x-auto"><table className="w-full text-left text-xs"><thead><tr className="text-slate-500"><th className="py-2">Time</th><th>Name</th><th>Actual L × B</th><th>± mm</th><th>Deformation</th><th>Packaging</th></tr></thead><tbody>{sessionLog.map((row, index) => <tr key={`${row.timestamp}-${index}`} className="border-t border-white/[0.06] text-slate-300"><td className="py-2">{new Date(row.timestamp).toLocaleTimeString()}</td><td>{formatClassName(row.object_class)}</td><td>{row.length.toFixed(1)} × {row.width.toFixed(1)} {row.unit}</td><td>{row.precision_margin_mm?.toFixed(1) ?? "—"}</td><td>{row.deformation_status}</td><td>{row.packaging_tier} {row.packaging_dimensions}</td></tr>)}</tbody></table></div>}
+          {sessionLog.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="text-slate-500">
+                    <th className="py-2">Time</th>
+                    <th>Name</th>
+                    <th>Actual L × B</th>
+                    <th>± mm</th>
+                    <th>Packaging</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sessionLog.map((row, index) => (
+                    <tr
+                      key={`${row.timestamp}-${index}`}
+                      className="border-t border-white/[0.06] text-slate-300"
+                    >
+                      <td className="py-2">
+                        {new Date(row.timestamp).toLocaleTimeString()}
+                      </td>
+                      <td>{formatClassName(row.object_class)}</td>
+                      <td>
+                        {row.length.toFixed(1)} × {row.width.toFixed(1)}{" "}
+                        {row.unit}
+                      </td>
+                      <td>{row.precision_margin_mm?.toFixed(1) ?? "—"}</td>
+                      <td>
+                        {row.packaging_tier} {row.packaging_dimensions}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </section>}
 
         {result && (
@@ -1284,8 +1921,6 @@ export default function App() {
                           </div>
                         </div>
                       </div>
-                      {settings.operationMode === "deformation" && <div className="mt-3 rounded-lg bg-white/[0.03] p-3 text-xs text-slate-300"><strong className="text-white">Deformation Analysis</strong><div className="mt-1">Status: Unable to Determine · Reference vs. current contour comparison requires a tracked live baseline.</div></div>}
-                      {settings.operationMode === "packaging" && object.packaging && <div className="mt-3 rounded-lg bg-white/[0.03] p-3 text-xs text-slate-300"><strong className="text-white">Smart Packaging Recommendation</strong><div className="mt-1">Actual {object.packaging.actual_dimensions.length.toFixed(1)} × {object.packaging.actual_dimensions.breadth.toFixed(1)} {object.dimensions.unit} · Internal {object.packaging.recommended_internal_dimensions.length.toFixed(1)} × {object.packaging.recommended_internal_dimensions.breadth.toFixed(1)} {object.dimensions.unit}</div><div>{object.packaging.box_tier} · {object.packaging.shape_profile}</div><div>{object.packaging.fragility_estimate}</div><div className="mt-1">Materials: {object.packaging.protective_materials.join(", ")}</div><div>Risks: {object.packaging.risk_alerts.join(" · ")}</div></div>}
                     </div>
                   );
                 })}
@@ -1295,9 +1930,15 @@ export default function App() {
               {result.annotated_image_base64 && (
                 <div className="relative overflow-hidden rounded-xl border border-white/10">
                   <img
+                    ref={resultImageRef}
+                    onLoad={drawResultPackagingOverlay}
                     src={`data:image/png;base64,${livePreviewMode === "background_filtered" ? result.background_filtered_base64 ?? result.annotated_image_base64 : livePreviewMode === "noise_reduced" ? result.noise_reduced_base64 ?? result.annotated_image_base64 : result.annotated_image_base64}`}
                     alt="Annotated result"
-                    className="w-full object-contain"
+                    className="block w-full object-contain"
+                  />
+                  <canvas
+                    ref={resultOverlayCanvasRef}
+                    className="pointer-events-none absolute inset-0 h-full w-full"
                   />
                 </div>
               )}

@@ -3,7 +3,12 @@ export type Status = "PASS" | "FAIL";
 export type LiveStatus = Status | "UNCALIBRATED";
 export type CalibrationMode = "aruco" | "auto" | "manual";
 export type ModelChoice = "pretrained" | "custom";
-export type OperationMode = "standard" | "background" | "deformation" | "packaging";
+export type OperationMode = "standard" | "background" | "packaging";
+export type PackagingMaterialChoice =
+  | "glass_ceramic"
+  | "electronics"
+  | "plastic_metal"
+  | "soft_fabric";
 export type BackgroundFilterMode = "off" | "workspace_roi" | "desk_subtraction";
 
 export interface DimensionTolerance {
@@ -49,8 +54,49 @@ export interface PackagingRecommendation {
   box_tier: string;
   footprint_fill_percent: number;
   protective_materials: string[];
+  packing_instructions?: string[];
+  cushioning_summary?: string;
   risk_alerts: string[];
   solidity: number;
+  circularity?: number;
+  material_certainty?: string;
+  material_category?: string;
+  needs_material_confirmation?: boolean;
+  clarifying_question?: string | null;
+  confirmed_material?: string | null;
+}
+
+export interface PackagingChatQuickReply {
+  id: PackagingMaterialChoice;
+  label: string;
+}
+
+export interface PackagingChatRequest {
+  class_name: string;
+  length: number;
+  breadth: number;
+  unit: Unit;
+  base_clearance_mm: number;
+  message?: string;
+  material_choice?: PackagingMaterialChoice | null;
+  current_material?: string | null;
+  shape_profile?: string | null;
+  solidity?: number | null;
+  circularity?: number | null;
+}
+
+export interface PackagingChatResponse {
+  reply: string;
+  recommendation: PackagingRecommendation;
+  quick_replies: PackagingChatQuickReply[];
+  confirmed_material: string | null;
+}
+
+export interface PackagingChatMessage {
+  id: string;
+  role: "assistant" | "user";
+  text: string;
+  quickReplies?: PackagingChatQuickReply[];
 }
 
 export interface MeasurementResponse {
@@ -91,18 +137,7 @@ export interface LiveTrackedObject {
   status: LiveStatus;
   ppm: number | null;
   accuracy_margin_mm?: number | null;
-  deformation?: DeformationAnalysis;
   packaging?: PackagingRecommendation;
-}
-
-export interface DeformationAnalysis {
-  status: "Normal" | "Possible Deformation" | "Deformation Detected" | "Unable to Determine";
-  deformation_type: string;
-  confidence: number;
-  reference_dims: { length: number; breadth: number; unit: Unit } | null;
-  current_dims: { length: number; breadth: number; unit: Unit } | null;
-  delta_pct: { length: number; breadth: number; aspect_ratio: number; solidity?: number; shape_distance?: number } | null;
-  defect_points: { x: number; y: number; depth_mm: number }[];
 }
 
 export interface LiveFrameResponse {

@@ -15,7 +15,7 @@ from starlette.concurrency import run_in_threadpool
 
 from backend import database
 from backend.exports import build_csv, build_pdf
-from src.deformation import DeformationAnalyzer
+from src.packaging import process_packaging_chat
 from src.preprocessing import capture_background
 from backend.schemas import (
     HealthResponse,
@@ -23,6 +23,8 @@ from backend.schemas import (
     InspectionHistorySaveRequest,
     MeasurementFormConfig,
     MeasurementResponse,
+    PackagingChatRequest,
+    PackagingChatResponse,
     SessionExportRequest,
 )
 from config.settings import CUSTOM_MODEL_PATH, FALLBACK_MODEL_NAME, PROJECT_ROOT
@@ -289,7 +291,6 @@ async def live(websocket: WebSocket) -> None:
 
     await websocket.accept()
     reset_live_tracker_state()
-    deformation_analyzer = DeformationAnalyzer()
     try:
         while True:
             packet = await websocket.receive_bytes()
@@ -341,7 +342,6 @@ async def live(websocket: WebSocket) -> None:
                     background_filter_mode=config.background_filter_mode,
                     include_previews=config.include_previews,
                     packaging_clearance_mm=config.packaging_clearance_mm,
-                    deformation_analyzer=deformation_analyzer,
                     nominal=nominal,
                     tolerances=tolerances,
                 )
@@ -457,3 +457,24 @@ def export_pdf(request: SessionExportRequest) -> Response:
     except ImportError as error:
         raise HTTPException(status_code=503, detail="Install fpdf2 for PDF export.") from error
     return Response(content, media_type="application/pdf", headers={"Content-Disposition": "attachment; filename=irine-ai-session.pdf"})
+
+
+@app.post("/api/packaging/chat", response_model=PackagingChatResponse)
+def packaging_chat(request: PackagingChatRequest) -> dict[str, Any]:
+    """Process initial Smart Packaging recommendations and interactive user follow-ups."""
+    try:
+        return process_packaging_chat(
+            class_name=request.class_name,
+            length=request.length,
+            breadth=request.breadth,
+            unit=request.unit,
+            base_clearance_mm=request.base_clearance_mm,
+            message=request.message,
+            material_choice=request.material_choice,
+            current_material=request.current_material,
+            shape_profile=request.shape_profile,
+            solidity=request.solidity,
+            circularity=request.circularity,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
